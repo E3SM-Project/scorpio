@@ -1217,7 +1217,23 @@ int pio_iosys_async_hdf5_rearr_write_op_add(file_desc_t *file, int nvars, int fn
   int ret = PIO_NOERR;
 
   assert(file && file->iosystem && (nvars > 0) && (fndims > 0) && varids && iodesc);
-  assert(agg_buf && (agg_buf_sz > 0));
+  /* agg_buf_sz == 0 is a legitimate value here, NOT a sign of a missing
+   * buffer: Contig_rearr::aggregate_comp2io() mallocs agg_buf_sz bytes
+   * unconditionally on every agg-root rank, and an agg-root's own
+   * aggregated chunk (nvars * agg_iochunk_sz_ * elem_mpi_type_sz_) can
+   * legitimately be empty - e.g. an unevenly distributed or "holes"
+   * decomposition where this I/O rank's assigned portion of the global
+   * array has zero elements for this variable/call. malloc(0) on this
+   * platform returns a valid, non-NULL pointer (confirmed by this exact
+   * assert previously firing in that case, via
+   * pio_decomp_tests_1d_np2_nio2_st1's nc_wr_1d_bc_with_holes scenario),
+   * so agg_buf is still non-NULL and this rank must still queue (and its
+   * worker thread must still run) the op below: rearrange_data() is
+   * COLLECTIVE on rearr_comm_ across every I/O rank, including this one,
+   * regardless of how much data it personally contributes - skipping the
+   * op here would leave this rank out of that collective while another
+   * I/O rank's worker thread waits on it. */
+  assert(agg_buf);
 
   iosystem_desc_t *ios = file->iosystem;
   assert(ios);

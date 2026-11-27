@@ -148,7 +148,16 @@ namespace SPIO{
          * non-NULL agg_buf_out (or pass that ownership on to something that
          * will) - this function never frees it itself on success. On
          * failure *agg_buf_out is left NULL (any partial allocation freed
-         * here) and *agg_buf_sz_out is left 0. */
+         * here) and *agg_buf_sz_out is left 0.
+         *
+         * IMPORTANT: on an agg-root rank, agg_buf_sz_out == 0 is a valid,
+         * non-error outcome (this rank's assigned portion of the global
+         * array is legitimately empty for this call - e.g. an unevenly
+         * distributed or "holes" decomposition) and agg_buf_out is still
+         * non-NULL in that case (malloc(0) succeeds on common platforms).
+         * A caller must not treat "agg_buf_sz_out == 0" as "this rank is
+         * not an agg-root" - use is_agg_root() for that, and do not assert
+         * agg_buf_sz_out > 0 downstream of a non-NULL agg_buf_out. */
         int aggregate_comp2io(const void *sbuf, std::size_t sbuf_sz,
                               void *&agg_buf_out, std::size_t &agg_buf_sz_out, int nvars);
 
