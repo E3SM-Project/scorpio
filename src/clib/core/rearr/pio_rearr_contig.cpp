@@ -60,7 +60,7 @@ int SPIO::DataRearr::Contig_rearr::init(int pio_type,
   assert(ndims > 0);
 
   lcompmap_sz_ = compmap_sz;
-  gdecomp_sz_ = std::accumulate(gdimlen, gdimlen + ndims, 1, std::multiplies<int>());
+  gdecomp_sz_ = std::accumulate(gdimlen, gdimlen + ndims, static_cast<PIO_Offset>(1), std::multiplies<PIO_Offset>());
   std::copy(gdimlen, gdimlen + ndims, std::back_inserter(gdimlen_));
   dim_chunk_sz_.resize(ndims);
   dim_chunk_sz_[ndims - 1] = 1;
