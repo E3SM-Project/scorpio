@@ -78,6 +78,39 @@
  *      (repeat ~75 times) version of scenario 19's race, since a
  *      single-shot scenario passes by luck most of the time.
  *
+ * Scenarios 22-25 (PIO_USE_ASYNC_WR_THREAD && PIO_USE_HDF5_MULTI_DATASET_IO)
+ * test the H5Dwrite_multi() batching added to the asynchronous write path's
+ * pio_iosys_async_op_hdf5_write_impl() (the "HDF5 multi-dataset I/O" plan,
+ * Task 3):
+ *  22. test_hdf5_md_write_async_multivar - 3 variables sharing one (BOX)
+ *      decomposition, written via PIOc_write_darray_multi() through the
+ *      plain async write op (pio_iosys_async_hdf5_write_op_add(), tagged
+ *      SPIO_ASYNC_HDF5_MD_WRITE_OP in this build), PIOc_sync(), read back,
+ *      assert. (Not SUBSET - SUBSET's async write path has a pre-existing,
+ *      out-of-scope SEGV on this file's disjoint-procs topology, backlog
+ *      item 2, documented on test_native_reopen_roundtrip_subset().)
+ *  23. test_hdf5_md_write_async_fillvalue - a SUBSET-rearranger
+ *      decomposition with needsfill == true, 2 variables, confirming the
+ *      DARRAY_FILL dispatch's wr_fillbuf branch is correctly batched -
+ *      modeled closely on test_write_multi_dataset_with_holes()
+ *      (test_darray_hdf5_contig.cpp), including its close+reopen-then-read
+ *      verification shape, which this task found to matter (see this
+ *      scenario's own doc comment for two other shapes that looked
+ *      equivalent but were not).
+ *  24. test_hdf5_md_write_async_record_frame - 2 variables on a record
+ *      (unlimited) dimension, written at 2 frames via the async op path,
+ *      asserting no cross-variable frame contamination - exercises the
+ *      update_reg_infos_start_frame() call sequence described on
+ *      pio_iosys_async_op_hdf5_write_impl() at both frame 0 and frame > 0.
+ *  25. test_hdf5_md_write_async_rearr_combined (PIO_USE_ASYNC_WR_REARR
+ *      additionally required) - multiple variables sharing a CONTIG
+ *      decomposition through the rearrange-dispatched path
+ *      (pio_iosys_async_hdf5_rearr_write_op_add() ->
+ *      pio_iosys_async_op_hdf5_rearr_write_impl() ->
+ *      pio_iosys_async_op_hdf5_write_impl()), confirming the batching
+ *      change works correctly when reached via that second caller too, not
+ *      just the plain write op (scenario 22).
+ *
  * This file adds tests only - it does not change any production code.
  *
  * Known pre-existing, out-of-scope issues this file deliberately works
@@ -3406,6 +3439,649 @@ static int test_async_rearr_contig_shared_ioid_read_write_stress(MPI_Comm test_c
 }
 #endif /* PIO_USE_ASYNC_WR_REARR */
 
+#if PIO_USE_ASYNC_WR_THREAD && PIO_USE_HDF5_MULTI_DATASET_IO
+/* ------------------------------------------------------------------------
+ * Scenario 22: 3 variables sharing one (BOX) decomposition, written via
+ * PIOc_write_darray_multi() through the plain async write op
+ * (pio_iosys_async_hdf5_write_op_add()), confirming the H5Dwrite_multi()
+ * batching added to pio_iosys_async_op_hdf5_write_impl() still yields
+ * correct, per-variable data after a PIOc_sync()-forced completion.
+ *
+ * BOX (not CONTIG, and deliberately NOT SUBSET) so this scenario always
+ * reaches the plain write op (pio_iosys_async_hdf5_write_op_add(), tagged
+ * SPIO_ASYNC_HDF5_MD_WRITE_OP in this build) regardless of whether
+ * PIO_USE_ASYNC_WR_REARR happens to also be ON - CONTIG's combined
+ * rearrange+write op (scenario 25 below) is a separate caller of the same
+ * batching code, mutually exclusive with BOX's dispatch. SUBSET is avoided
+ * on this file's disjoint sync/async I/O procs topology (NUM_IO1) because
+ * it hits a hard, pre-existing, out-of-scope SEGV - see
+ * test_native_reopen_roundtrip_subset()'s doc comment above (backlog item
+ * 2: a NULL v1desc->fillbuf dereference at spio_async_hdf5_utils.cpp
+ * whenever the sync view's holegridsize is 0 while the async view's is > 0,
+ * exactly what this disjoint topology produces) - confirmed by this task
+ * hitting that exact SEGV when this scenario was first written with
+ * SUBSET. BOX's needsfill is always true (BOX always covers the full
+ * array - see the comment above PIOc_write_darray_multi_impl()'s needsfill
+ * block in pio_darray.cpp), but its fill is folded into the rearranger's
+ * own buffer rather than requiring the separate DARRAY_FILL op that trips
+ * the bug, so it is unaffected.
+ * ------------------------------------------------------------------------ */
+#define MD_ASYNC_MULTIVAR_NVARS 3
+
+static int test_hdf5_md_write_async_multivar(MPI_Comm test_comm, int my_rank, int ntasks)
+{
+  int ret = PIO_NOERR;
+  int iosysid = -1, ioid = -1, gdimlen = 0;
+  char filename[PIO_MAX_NAME + 1];
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_md_async_multivar.nc", TEST_NAME);
+
+  if((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                PIO_REARR_BOX, &iosysid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_multivar() FAILED: "
+      "PIOc_Init_Intracomm() returned %d\n", ret);
+    return ret;
+  }
+
+  if((ret = init_test_decomp(iosysid, my_rank, ntasks, PIO_REARR_BOX, &gdimlen, &ioid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_multivar() FAILED: "
+      "PIOc_init_decomp() returned %d\n", ret);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  int nerrs = 0;
+  int ncid = -1, dimid = -1;
+  int varids[MD_ASYNC_MULTIVAR_NVARS] = {-1, -1, -1};
+  char varname[PIO_MAX_NAME + 1];
+  int format = PIO_IOTYPE_HDF5;
+
+  ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER);
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, DIM_NAME, (PIO_Offset) gdimlen, &dimid); }
+  for(int v = 0; (ret == PIO_NOERR) && (v < MD_ASYNC_MULTIVAR_NVARS); v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_md_%d", VAR_NAME, v);
+    ret = PIOc_def_var(ncid, varname, PIO_INT, NDIM1, &dimid, &varids[v]);
+  }
+  if(ret == PIO_NOERR){ ret = PIOc_enddef(ncid); }
+
+  if(ret != PIO_NOERR){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_multivar() FAILED: "
+      "create/def/enddef returned %d\n", ret);
+    if(ncid >= 0){ PIOc_closefile(ncid); }
+    PIOc_freedecomp(iosysid, ioid);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  /* Flat layout: MD_ASYNC_MULTIVAR_NVARS contiguous blocks of
+   * MAPLEN_PER_RANK values each - matches PIOc_write_darray_multi()'s
+   * documented contract. */
+  std::vector<int> wdata(MD_ASYNC_MULTIVAR_NVARS * MAPLEN_PER_RANK);
+  for(int v = 0; v < MD_ASYNC_MULTIVAR_NVARS; v++){
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[v * MAPLEN_PER_RANK + i] = 1000 * v + 100 * my_rank + i;
+    }
+  }
+
+  /* fillvalue must NOT be NULL here: empirically (found while writing this
+   * scenario - see this task's report), write_desc_info.needsfill is true
+   * for the BOX rearranger's ASYNC view even for this full, dense
+   * compmap (unlike test_native_reopen_roundtrip_box()'s single-variable
+   * PIOc_write_darray(), which never reaches this fillvalue-dereferencing
+   * code path - PIOc_write_darray_impl() explicitly skips resolving
+   * vdesc->fillvalue for HDF5/HDF5C ("TODO handle fill values for HDF5 type
+   * later", pio_darray.cpp) and buffers through wmulti_buffer instead of
+   * calling PIOc_write_darray_multi_impl()'s needsfill prefill block
+   * directly with a caller-supplied pointer). A NULL fillvalue here
+   * segfaults inside PIOc_write_darray_multi_impl()'s own BOX/CONTIG
+   * fillvalue prefill (pio_darray.cpp, gated on "needsfill && (BOX ||
+   * CONTIG)"), confirmed by hitting exactly that crash (memcpy from a NULL
+   * fillvalue, pio_darray.cpp:343) when this scenario was first written
+   * with a NULL fillvalue.
+   *
+   * This crashes with the SAME SYMPTOM (NULL-fillvalue dereference in that
+   * same prefill block) as the already-documented CONTIG needsfill-always-true
+   * issue (test_async_rearr_contig_multivar_fillvalue()'s doc comment above),
+   * but is NOT confirmed to share CONTIG's root cause. CONTIG's needsfill is
+   * unconditionally hardcoded true by init_iodesc_contig_rearr_fields()
+   * (pioc.cpp) - a known, deliberate (if overly conservative) shortcut. BOX's
+   * needsfill, by contrast, is a genuine computed value - determine_fill()
+   * (pio_rearrange.cpp) sets it via an Allreduce comparing the decomposition's
+   * actual total mapped length against the full grid size, architecturally
+   * identical for the sync and async io_desc_info_t views - and this
+   * decomposition's compmap (init_test_decomp()) is genuinely dense, so
+   * determine_fill() should legitimately compute needsfill == false here. If
+   * it is actually computing true (which this NULL-fillvalue crash implies),
+   * the most likely explanation is a distinct bug in how the async-view
+   * io_desc_info_t gets populated/wired into that computation for BOX - NOT
+   * a rediscovery of CONTIG's hardcoded-true mechanism. This task did not
+   * trace that further (out of scope - see this task's report); a future
+   * investigator should not assume CONTIG's fix (making needsfill a real
+   * computed value) already covers this, since BOX's needsfill computation
+   * is already supposed to be real. This decomposition has no actual holes,
+   * so the fillvalue's value is never observed in the output - it only needs
+   * to be non-NULL. */
+  std::vector<int> fillvalue_flat(MD_ASYNC_MULTIVAR_NVARS, 0);
+  if((ret = PIOc_write_darray_multi(ncid, varids, ioid, MD_ASYNC_MULTIVAR_NVARS,
+                                    (PIO_Offset) MAPLEN_PER_RANK, wdata.data(),
+                                    NULL, (const void **) fillvalue_flat.data(), false))){
+    fprintf(stderr, "test_hdf5_md_write_async_multivar() FAILED (rank %d): "
+      "PIOc_write_darray_multi() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  if((ret = PIOc_sync(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_multivar() FAILED (rank %d): "
+      "PIOc_sync() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  for(int v = 0; v < MD_ASYNC_MULTIVAR_NVARS; v++){
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if((ret = PIOc_read_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+      fprintf(stderr, "test_hdf5_md_write_async_multivar() FAILED (rank %d): "
+        "PIOc_read_darray(var %d) returned %d\n", my_rank, v, ret);
+      nerrs++;
+      continue;
+    }
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 1000 * v + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        fprintf(stderr, "test_hdf5_md_write_async_multivar() FAILED (rank %d): "
+          "var %d rdata[%d] (%d) != expected (%d)\n", my_rank, v, i, rdata[i], expected);
+        nerrs++;
+        break;
+      }
+    }
+  }
+
+  PIOc_closefile(ncid);
+  PIOc_freedecomp(iosysid, ioid);
+  finalize_iosys(iosysid);
+
+  if(my_rank == 0){
+    remove(filename);
+  }
+
+  return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
+}
+
+/* ------------------------------------------------------------------------
+ * Scenario 23: a SUBSET-rearranger decomposition with needsfill == true
+ * (holes: every MD_ASYNC_FILL_MASK_OFFSET-th global index is omitted from
+ * every rank's compmap), 2 variables, confirming the DARRAY_FILL dispatch
+ * (pio_iosys_async_hdf5_write_op_add() called with fill=1, i.e.
+ * wcache->wr_fillbuf == true) is correctly batched.
+ *
+ * Mirrors test_write_multi_dataset_with_holes() (test_darray_hdf5_contig.cpp,
+ * Task 2 Step 6) as closely as this file's own conventions allow - same
+ * NUM_IO1/STRIDE1/BASE0 disjoint-procs topology, same "skip every Nth global
+ * index" hole technique, same close+reopen-then-read-via-a-full-decomposition
+ * verification shape. That test passes under this same build's
+ * PIO_USE_ASYNC_WR_THREAD=ON (confirmed: it is part of this file's own
+ * baseline ctest run), so this shape is known to actually work through the
+ * async SUBSET fill-write path, unlike two shapes tried first while writing
+ * this scenario that were NOT modeled on it closely enough and hit what
+ * turned out to be test-construction issues, not production bugs: reading
+ * back through the SAME still-open ncid with a second decomposition (ioid)
+ * instead of closing and reopening the file first, and a niotasks ==
+ * ntasks ("every rank is an I/O proc") topology instead of NUM_IO1 - both
+ * produced incorrect (not merely crashing) read-back data, reproducing
+ * byte-for-byte identically with PIO_USE_HDF5_MULTI_DATASET_IO's batching
+ * code path temporarily forced off during this task's own debugging, so
+ * neither was caused by this task's H5Dwrite_multi() change. Given this
+ * exact shape (NUM_IO1, close+reopen) is independently proven to work, this
+ * task did not chase further the root cause of those two other shapes'
+ * failures - out of scope for a task that only adds batching + tests.
+ * ------------------------------------------------------------------------ */
+#define MD_ASYNC_FILL_NVARS 2
+#define MD_ASYNC_FILL_MAPLEN_PER_RANK 6
+#define MD_ASYNC_FILL_MASK_OFFSET 3
+
+static int test_hdf5_md_write_async_fillvalue(MPI_Comm test_comm, int my_rank, int ntasks)
+{
+  int ret = PIO_NOERR;
+  int iosysid = -1, ioid = -1, full_ioid = -1;
+  char filename[PIO_MAX_NAME + 1];
+  const int gdimlen = MD_ASYNC_FILL_MAPLEN_PER_RANK * ntasks;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_md_async_fillvalue.nc", TEST_NAME);
+
+  if((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                PIO_REARR_SUBSET, &iosysid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_fillvalue() FAILED: "
+      "PIOc_Init_Intracomm() returned %d\n", ret);
+    return ret;
+  }
+
+  /* Holed compmap: global index g (0-based) is included (as the 1-based
+   * value g+1) unless it is a multiple of MD_ASYNC_FILL_MASK_OFFSET - same
+   * technique as test_write_multi_dataset_with_holes(). */
+  std::vector<PIO_Offset> compmap;
+  for(int g = my_rank * MD_ASYNC_FILL_MAPLEN_PER_RANK; g < (my_rank + 1) * MD_ASYNC_FILL_MAPLEN_PER_RANK; g++){
+    if((g % MD_ASYNC_FILL_MASK_OFFSET) != 0){
+      compmap.push_back(static_cast<PIO_Offset>(g + 1));
+    }
+  }
+
+  if((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, &gdimlen, (int) compmap.size(),
+                             compmap.data(), &ioid, PIO_REARR_SUBSET, NULL, NULL))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_fillvalue() FAILED: "
+      "PIOc_init_decomp() returned %d\n", ret);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  int nerrs = 0;
+  int ncid = -1, ncid2 = -1, dimid = -1;
+  int varids[MD_ASYNC_FILL_NVARS] = {-1, -1};
+  char varname[PIO_MAX_NAME + 1];
+  int format = PIO_IOTYPE_HDF5;
+
+  ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER);
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, DIM_NAME, (PIO_Offset) gdimlen, &dimid); }
+  for(int v = 0; (ret == PIO_NOERR) && (v < MD_ASYNC_FILL_NVARS); v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_md_fill_%d", VAR_NAME, v);
+    ret = PIOc_def_var(ncid, varname, PIO_INT, NDIM1, &dimid, &varids[v]);
+  }
+  if(ret == PIO_NOERR){ ret = PIOc_enddef(ncid); }
+
+  if(ret != PIO_NOERR){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_fillvalue() FAILED: "
+      "create/def/enddef returned %d\n", ret);
+    if(ncid >= 0){ PIOc_closefile(ncid); }
+    PIOc_freedecomp(iosysid, ioid);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  const int FILLVAL_BASE = -777;
+  std::vector<int> fillvalue_flat(MD_ASYNC_FILL_NVARS);
+  for(int v = 0; v < MD_ASYNC_FILL_NVARS; v++){
+    fillvalue_flat[v] = FILLVAL_BASE - v;
+  }
+
+  std::vector<int> wdata(MD_ASYNC_FILL_NVARS * compmap.size());
+  for(int v = 0; v < MD_ASYNC_FILL_NVARS; v++){
+    for(std::size_t i = 0; i < compmap.size(); i++){
+      int g = (int) compmap[i] - 1;
+      wdata[v * compmap.size() + i] = 1000 * v + g;
+    }
+  }
+
+  if(!compmap.empty()){
+    if((ret = PIOc_write_darray_multi(ncid, varids, ioid, MD_ASYNC_FILL_NVARS,
+                                      (PIO_Offset) compmap.size(), wdata.data(), NULL,
+                                      (const void **) fillvalue_flat.data(), false))){
+      fprintf(stderr, "test_hdf5_md_write_async_fillvalue() FAILED (rank %d): "
+        "PIOc_write_darray_multi() returned %d\n", my_rank, ret);
+      nerrs++;
+    }
+  }
+
+  if((ret = PIOc_closefile(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_fillvalue() FAILED (rank %d): "
+      "PIOc_closefile() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  if((ret = PIOc_openfile(iosysid, &ncid2, &format, filename, PIO_NOWRITE))){
+    fprintf(stderr, "test_hdf5_md_write_async_fillvalue() FAILED (rank %d): "
+      "PIOc_openfile() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+  else{
+    /* Read back the FULL (hole-free) global array via a separate, complete
+     * decomposition, so every global index - written or fill - gets checked
+     * on every rank. */
+    std::vector<PIO_Offset> full_compmap(MD_ASYNC_FILL_MAPLEN_PER_RANK);
+    std::iota(full_compmap.begin(), full_compmap.end(),
+              static_cast<PIO_Offset>(my_rank * MD_ASYNC_FILL_MAPLEN_PER_RANK + 1));
+    if((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, &gdimlen, MD_ASYNC_FILL_MAPLEN_PER_RANK,
+                               full_compmap.data(), &full_ioid, PIO_REARR_SUBSET, NULL, NULL))){
+      fprintf(stderr, "test_hdf5_md_write_async_fillvalue() FAILED (rank %d): "
+        "PIOc_init_decomp(full) returned %d\n", my_rank, ret);
+      nerrs++;
+    }
+    else{
+      for(int v = 0; v < MD_ASYNC_FILL_NVARS; v++){
+        int varid = -1;
+        snprintf(varname, PIO_MAX_NAME + 1, "%s_md_fill_%d", VAR_NAME, v);
+        std::vector<int> rdata(MD_ASYNC_FILL_MAPLEN_PER_RANK, -999999);
+        if((ret = PIOc_inq_varid(ncid2, varname, &varid)) ||
+           (ret = PIOc_read_darray(ncid2, varid, full_ioid, MD_ASYNC_FILL_MAPLEN_PER_RANK, rdata.data()))){
+          fprintf(stderr, "test_hdf5_md_write_async_fillvalue() FAILED (rank %d): "
+            "reading var %d back (full decomp) returned %d\n", my_rank, v, ret);
+          nerrs++;
+          continue;
+        }
+        for(int i = 0; i < MD_ASYNC_FILL_MAPLEN_PER_RANK; i++){
+          int g = my_rank * MD_ASYNC_FILL_MAPLEN_PER_RANK + i;
+          bool is_hole = ((g % MD_ASYNC_FILL_MASK_OFFSET) == 0);
+          int expected = is_hole ? fillvalue_flat[v] : (1000 * v + g);
+          if(rdata[i] != expected){
+            fprintf(stderr, "test_hdf5_md_write_async_fillvalue() FAILED (rank %d): "
+              "var %d g=%d (%s) rdata[%d] (%d) != expected (%d)\n", my_rank, v, g,
+              is_hole ? "hole" : "data", i, rdata[i], expected);
+            nerrs++;
+          }
+        }
+      }
+      PIOc_freedecomp(iosysid, full_ioid);
+    }
+    PIOc_closefile(ncid2);
+  }
+
+  PIOc_freedecomp(iosysid, ioid);
+  finalize_iosys(iosysid);
+
+  if(my_rank == 0){
+    remove(filename);
+  }
+
+  return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
+}
+
+/* ------------------------------------------------------------------------
+ * Scenario 24: 2 variables on a record (unlimited) dimension, written at 2
+ * different frame (record) indices via 2 separate PIOc_write_darray_multi()
+ * calls through the plain async write op, asserting no cross-variable or
+ * cross-frame contamination.
+ *
+ * Note (documented, not fixed - matches
+ * test_write_multi_dataset_record_frame()'s identical note in
+ * test_darray_hdf5_contig.cpp): pio_iosys_async_op_hdf5_write_impl() uses
+ * the predicate "(fndims > 1) && (vdesc->record > 0)" (spio_async_hdf5_utils.cpp)
+ * to decide whether to apply the frame[vidx] override via
+ * update_reg_infos_start_frame() - i.e. it SKIPS the override specifically
+ * when the variable's current frame is 0, unlike the synchronous HDF5 write
+ * path (pio_darray_int.cpp's write_darray_multi_par(), predicate
+ * "vdesc->record >= 0 && fndims > 1"). Since the default start computed by
+ * spio_find_start_count() before any override is already 0, this is benign
+ * ONLY at frame 0 (both predicates produce the same observable start); this
+ * test exercises frame_vals = {0, 1} so both predicate branches run, under
+ * real multi-variable batching.
+ *
+ * BOX (not CONTIG, and not SUBSET - see scenario 23's note on SUBSET's
+ * pre-existing async SEGV) so this scenario always reaches the plain write
+ * op regardless of PIO_USE_ASYNC_WR_REARR. fillvalue must NOT be NULL: as
+ * found while writing scenario 22 above, write_desc_info.needsfill is true
+ * for BOX's async view even for this full, dense compmap, and
+ * PIOc_write_darray_multi_impl()'s BOX/CONTIG fillvalue prefill
+ * (pio_darray.cpp) dereferences it unconditionally when needsfill is true -
+ * see scenario 22's doc comment for the full empirical finding.
+ * ------------------------------------------------------------------------ */
+#define MD_ASYNC_RF_NVARS 2
+#define MD_ASYNC_RF_NUM_FRAMES 2
+
+static int test_hdf5_md_write_async_record_frame(MPI_Comm test_comm, int my_rank, int ntasks)
+{
+  int ret = PIO_NOERR;
+  int iosysid = -1, ioid = -1;
+  char filename[PIO_MAX_NAME + 1];
+  const int frame_vals[MD_ASYNC_RF_NUM_FRAMES] = {0, 1};
+  const int gdimlen = MAPLEN_PER_RANK * ntasks;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_md_async_record_frame.nc", TEST_NAME);
+
+  if((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                PIO_REARR_BOX, &iosysid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_record_frame() FAILED: "
+      "PIOc_Init_Intracomm() returned %d\n", ret);
+    return ret;
+  }
+
+  if((ret = init_test_decomp(iosysid, my_rank, ntasks, PIO_REARR_BOX, NULL, &ioid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_record_frame() FAILED: "
+      "PIOc_init_decomp() returned %d\n", ret);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  int nerrs = 0;
+  int ncid = -1, recdimid = -1, xdimid = -1;
+  int dimids[2];
+  int varids[MD_ASYNC_RF_NVARS];
+  char varname[PIO_MAX_NAME + 1];
+  int format = PIO_IOTYPE_HDF5;
+
+  ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER);
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, "time", PIO_UNLIMITED, &recdimid); }
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, DIM_NAME, (PIO_Offset) gdimlen, &xdimid); }
+  dimids[0] = recdimid;
+  dimids[1] = xdimid;
+  for(int v = 0; (ret == PIO_NOERR) && (v < MD_ASYNC_RF_NVARS); v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_md_rf_%d", VAR_NAME, v);
+    ret = PIOc_def_var(ncid, varname, PIO_INT, 2, dimids, &varids[v]);
+  }
+  if(ret == PIO_NOERR){ ret = PIOc_enddef(ncid); }
+
+  if(ret != PIO_NOERR){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_record_frame() FAILED: "
+      "create/def/enddef returned %d\n", ret);
+    if(ncid >= 0){ PIOc_closefile(ncid); }
+    PIOc_freedecomp(iosysid, ioid);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  /* fillvalue must NOT be NULL here - see this function's doc comment and
+   * scenario 22's doc comment above for the empirical BOX-needsfill finding.
+   * This decomposition has no actual holes, so the fillvalue's value is
+   * never observed in the output - it only needs to be non-NULL. */
+  std::vector<int> fillvalue_flat(MD_ASYNC_RF_NVARS, 0);
+
+  bool setup_ok = true;
+  for(int fidx = 0; setup_ok && (fidx < MD_ASYNC_RF_NUM_FRAMES); fidx++){
+    int frame_arr[MD_ASYNC_RF_NVARS];
+    std::vector<int> wdata(MD_ASYNC_RF_NVARS * MAPLEN_PER_RANK);
+
+    for(int v = 0; setup_ok && (v < MD_ASYNC_RF_NVARS); v++){
+      if((ret = PIOc_setframe(ncid, varids[v], frame_vals[fidx]))){
+        LOG_RANK0(my_rank, "test_hdf5_md_write_async_record_frame() FAILED: "
+          "PIOc_setframe() returned %d\n", ret);
+        nerrs++;
+        setup_ok = false;
+        break;
+      }
+      frame_arr[v] = frame_vals[fidx];
+      for(int i = 0; i < MAPLEN_PER_RANK; i++){
+        wdata[v * MAPLEN_PER_RANK + i] = 10000 * frame_vals[fidx] + 1000 * v + 100 * my_rank + i;
+      }
+    }
+
+    if(!setup_ok){
+      break;
+    }
+
+    if((ret = PIOc_write_darray_multi(ncid, varids, ioid, MD_ASYNC_RF_NVARS,
+                                      (PIO_Offset) MAPLEN_PER_RANK, wdata.data(),
+                                      frame_arr, (const void **) fillvalue_flat.data(), false))){
+      fprintf(stderr, "test_hdf5_md_write_async_record_frame() FAILED (rank %d): "
+        "PIOc_write_darray_multi() returned %d (frame=%d)\n", my_rank, ret, frame_vals[fidx]);
+      nerrs++;
+    }
+  }
+
+  if((ret = PIOc_sync(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_record_frame() FAILED (rank %d): "
+      "PIOc_sync() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  for(int fidx = 0; fidx < MD_ASYNC_RF_NUM_FRAMES; fidx++){
+    for(int v = 0; v < MD_ASYNC_RF_NVARS; v++){
+      if((ret = PIOc_setframe(ncid, varids[v], frame_vals[fidx]))){
+        fprintf(stderr, "test_hdf5_md_write_async_record_frame() FAILED (rank %d): "
+          "PIOc_setframe() (read) returned %d\n", my_rank, ret);
+        nerrs++;
+        continue;
+      }
+      std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+      if((ret = PIOc_read_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+        fprintf(stderr, "test_hdf5_md_write_async_record_frame() FAILED (rank %d): "
+          "PIOc_read_darray() returned %d (frame=%d, v=%d)\n", my_rank, ret, frame_vals[fidx], v);
+        nerrs++;
+        continue;
+      }
+      for(int i = 0; i < MAPLEN_PER_RANK; i++){
+        int expected = 10000 * frame_vals[fidx] + 1000 * v + 100 * my_rank + i;
+        if(rdata[i] != expected){
+          fprintf(stderr, "test_hdf5_md_write_async_record_frame() FAILED (rank %d): "
+            "frame=%d v=%d rdata[%d] (%d) != expected (%d) - cross-contamination?\n",
+            my_rank, frame_vals[fidx], v, i, rdata[i], expected);
+          nerrs++;
+        }
+      }
+    }
+  }
+
+  PIOc_closefile(ncid);
+  PIOc_freedecomp(iosysid, ioid);
+  finalize_iosys(iosysid);
+
+  if(my_rank == 0){
+    remove(filename);
+  }
+
+  return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
+}
+
+#if PIO_USE_ASYNC_WR_REARR
+/* ------------------------------------------------------------------------
+ * Scenario 25: multiple variables sharing a CONTIG decomposition, written
+ * through the rearrange-dispatched path
+ * (pio_iosys_async_hdf5_rearr_write_op_add() ->
+ * pio_iosys_async_op_hdf5_rearr_write_impl() -> this task's
+ * pio_iosys_async_op_hdf5_write_impl()), confirming the H5Dwrite_multi()
+ * batching change works correctly when reached via that second caller too -
+ * the call-graph surface the plan review (F1) found completely unexamined
+ * in an earlier draft of this plan. This op keeps its unconditional
+ * SPIO_ASYNC_HDF5_REARR_WRITE_OP tag (not retagged to
+ * SPIO_ASYNC_HDF5_MD_WRITE_OP) even though it batches here - see this
+ * task's commit message.
+ * ------------------------------------------------------------------------ */
+#define MD_ASYNC_REARR_NVARS 3
+
+static int test_hdf5_md_write_async_rearr_combined(MPI_Comm test_comm, int my_rank, int ntasks)
+{
+  int ret = PIO_NOERR;
+  int iosysid = -1, ioid = -1;
+  char filename[PIO_MAX_NAME + 1];
+  /* niotasks == 1: see the matching comment on
+   * test_async_rearr_contig_write_sync_read_roundtrip() above (CONTIG +
+   * HDF5 + niotasks > 1 + a decomposed read hits a separate, pre-existing,
+   * out-of-scope bug unrelated to this plan). */
+  const int num_io_procs = 1;
+  const int gdimlen = MAPLEN_PER_RANK * ntasks;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_md_async_rearr_combined.nc", TEST_NAME);
+
+  if((ret = PIOc_Init_Intracomm(test_comm, num_io_procs, STRIDE1, BASE0,
+                                PIO_REARR_CONTIG, &iosysid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_combined() FAILED: "
+      "PIOc_Init_Intracomm() returned %d\n", ret);
+    return ret;
+  }
+
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+  if((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, &gdimlen, MAPLEN_PER_RANK,
+                             compmap.data(), &ioid, PIO_REARR_CONTIG, NULL, NULL))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_combined() FAILED: "
+      "PIOc_init_decomp() returned %d\n", ret);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  int nerrs = 0;
+  int ncid = -1, dimid = -1;
+  int varids[MD_ASYNC_REARR_NVARS];
+  char varname[PIO_MAX_NAME + 1];
+  int format = PIO_IOTYPE_HDF5;
+
+  ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER);
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, DIM_NAME, (PIO_Offset) gdimlen, &dimid); }
+  for(int v = 0; (ret == PIO_NOERR) && (v < MD_ASYNC_REARR_NVARS); v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_md_rearr_%d", VAR_NAME, v);
+    ret = PIOc_def_var(ncid, varname, PIO_INT, NDIM1, &dimid, &varids[v]);
+  }
+  if(ret == PIO_NOERR){ ret = PIOc_enddef(ncid); }
+
+  if(ret != PIO_NOERR){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_combined() FAILED: "
+      "create/def/enddef returned %d\n", ret);
+    if(ncid >= 0){ PIOc_closefile(ncid); }
+    PIOc_freedecomp(iosysid, ioid);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  /* fillvalue must NOT be NULL for a CONTIG decomposition here -
+   * init_iodesc_contig_rearr_fields() (pioc.cpp) unconditionally sets
+   * needsfill = true for CONTIG (a pre-existing, out-of-scope issue; see
+   * test_async_rearr_contig_multivar_fillvalue()'s doc comment above and
+   * test_darray_hdf5_contig.cpp's test_write_multi_dataset_nvarsN() for the
+   * same note). This test's compmap has no actual holes, so the fillvalue
+   * is never observed in the output - it is only supplied to avoid
+   * PIOc_write_darray_multi_impl() dereferencing a NULL fillvalue pointer. */
+  std::vector<int> fillvalue_flat(MD_ASYNC_REARR_NVARS, 0);
+
+  std::vector<int> wdata(MD_ASYNC_REARR_NVARS * MAPLEN_PER_RANK);
+  for(int v = 0; v < MD_ASYNC_REARR_NVARS; v++){
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[v * MAPLEN_PER_RANK + i] = 1000 * v + 100 * my_rank + i;
+    }
+  }
+
+  if((ret = PIOc_write_darray_multi(ncid, varids, ioid, MD_ASYNC_REARR_NVARS,
+                                    (PIO_Offset) MAPLEN_PER_RANK, wdata.data(), NULL,
+                                    (const void **) fillvalue_flat.data(), false))){
+    fprintf(stderr, "test_hdf5_md_write_async_rearr_combined() FAILED (rank %d): "
+      "PIOc_write_darray_multi() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  if((ret = PIOc_sync(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_rearr_combined() FAILED (rank %d): "
+      "PIOc_sync() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  for(int v = 0; v < MD_ASYNC_REARR_NVARS; v++){
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if((ret = PIOc_read_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+      fprintf(stderr, "test_hdf5_md_write_async_rearr_combined() FAILED (rank %d): "
+        "PIOc_read_darray(var %d) returned %d\n", my_rank, v, ret);
+      nerrs++;
+      continue;
+    }
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 1000 * v + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        fprintf(stderr, "test_hdf5_md_write_async_rearr_combined() FAILED (rank %d): "
+          "var %d rdata[%d] (%d) != expected (%d)\n", my_rank, v, i, rdata[i], expected);
+        nerrs++;
+        break;
+      }
+    }
+  }
+
+  PIOc_closefile(ncid);
+  PIOc_freedecomp(iosysid, ioid);
+  finalize_iosys(iosysid);
+
+  if(my_rank == 0){
+    remove(filename);
+  }
+
+  return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
+}
+#endif /* PIO_USE_ASYNC_WR_REARR */
+
+#endif /* PIO_USE_ASYNC_WR_THREAD && PIO_USE_HDF5_MULTI_DATASET_IO */
+
 /* ------------------------------------------------------------------------ */
 
 #define RUN_SCENARIO(call, name)                                              \
@@ -3527,6 +4203,31 @@ int main(int argc, char **argv)
     LOG_RANK0(my_rank, "test_async_rearr_contig_* scenarios SKIPPED "
       "(PIO_USE_ASYNC_WR_REARR is disabled in this build)\n");
 #endif
+
+#if PIO_USE_ASYNC_WR_THREAD && PIO_USE_HDF5_MULTI_DATASET_IO
+    RUN_SCENARIO(test_hdf5_md_write_async_multivar(test_comm, my_rank, ntasks),
+                 "test_hdf5_md_write_async_multivar");
+
+    RUN_SCENARIO(test_hdf5_md_write_async_fillvalue(test_comm, my_rank, ntasks),
+                 "test_hdf5_md_write_async_fillvalue");
+
+    RUN_SCENARIO(test_hdf5_md_write_async_record_frame(test_comm, my_rank, ntasks),
+                 "test_hdf5_md_write_async_record_frame");
+
+#if PIO_USE_ASYNC_WR_REARR
+    RUN_SCENARIO(test_hdf5_md_write_async_rearr_combined(test_comm, my_rank, ntasks),
+                 "test_hdf5_md_write_async_rearr_combined");
+#else
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_combined() SKIPPED "
+      "(PIO_USE_ASYNC_WR_REARR is disabled in this build)\n");
+#endif
+#else
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_* scenarios SKIPPED "
+      "(PIO_USE_ASYNC_WR_THREAD and/or PIO_USE_HDF5_MULTI_DATASET_IO is disabled in this "
+      "build)\n");
+#endif
+
+    MPI_Barrier(test_comm);
 
     if(single_rank_comm != MPI_COMM_NULL){
       MPI_Comm_free(&single_rank_comm);

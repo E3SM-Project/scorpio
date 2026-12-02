@@ -714,6 +714,26 @@ static int pio_iosys_async_op_hdf5_write_impl(void *pdata)
   /* Write data - one variable at a time (all regions for a variable written out in a single call) */
   var_desc_t *vdesc = NULL;
   void *bufptr = NULL;
+#if PIO_USE_HDF5_MULTI_DATASET_IO
+  /* Batch all nvars datasets sharing this decomposition into a single
+   * H5Dwrite_multi() call below instead of one H5Dwrite() call per variable -
+   * mirrors pio_darray_int.cpp:write_darray_multi_par()'s HDF5 case (see its
+   * own comment for the full rationale) using the same md_*
+   * array-building/assert/flush-once pattern. Kept as a separate, parallel
+   * implementation rather than a shared helper with write_darray_multi_par():
+   * the two functions pre-collect region info into different concrete types
+   * (std::vector<Util::RInfo> here vs. raw PIO_Offset** there) and sit in
+   * different enclosing control flow, so a shared loop body would need a
+   * type-erased or templated signature more invasive than this plan's scope
+   * justifies. */
+  std::vector<hid_t> md_dset_ids, md_mem_type_ids, md_mem_space_ids, md_file_space_ids;
+  std::vector<const void*> md_bufs;
+  md_dset_ids.reserve(nvars);
+  md_mem_type_ids.reserve(nvars);
+  md_mem_space_ids.reserve(nvars);
+  md_file_space_ids.reserve(nvars);
+  md_bufs.reserve(nvars);
+#endif
   for(int vidx = 0; vidx < nvars; vidx++){
     hid_t file_space_id = H5Dget_space(file->hdf5_vars[wcache->varids[vidx]].hdf5_dataset_id);
     if(file_space_id == H5I_INVALID_HID){
@@ -823,6 +843,27 @@ static int pio_iosys_async_op_hdf5_write_impl(void *pdata)
       }
     }
 
+#if PIO_USE_HDF5_MULTI_DATASET_IO
+    /* Defer the write: collect this variable's dataset/type/space/buffer into
+     * the md_* arrays declared above and write all nvars datasets together,
+     * after this loop, in a single H5Dwrite_multi() call.
+     *
+     * wbuf is safe to hold onto past this loop iteration, until the batched
+     * call below runs: it is either bufptr itself - an offset into
+     * wcache->iobuf/wcache->fillbuf, stable for this whole function's
+     * lifetime - or a freshly bget()-allocated conversion buffer returned by
+     * DTConverter::convert() above, which is retained (not reused or
+     * overwritten) until DTConverter::free(ncid) runs elsewhere, well after
+     * this function returns. So holding nvars such pointers here until after
+     * the batched call is exactly as safe as the unbatched (#else) code below
+     * already holding one such pointer implicitly across its own
+     * per-variable H5Dwrite()/H5Fflush() calls. */
+    md_dset_ids.push_back(file->hdf5_vars[wcache->varids[vidx]].hdf5_dataset_id);
+    md_mem_type_ids.push_back(file_var_ntype_id);
+    md_mem_space_ids.push_back(mem_space_id);
+    md_file_space_ids.push_back(file_space_id);
+    md_bufs.push_back(wbuf);
+#else
     if(H5Dwrite(file->hdf5_vars[wcache->varids[vidx]].hdf5_dataset_id, file_var_ntype_id, mem_space_id, file_space_id,
                  file->dxplid_coll, wbuf) < 0){
       return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
@@ -854,7 +895,63 @@ static int pio_iosys_async_op_hdf5_write_impl(void *pdata)
                      "The low level (HDF5) I/O library call failed to release a simple (or NULL) dataspace for variable (%s, varid=%d)",
                      nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, wcache->varids[vidx]), wcache->varids[vidx]);
     }
+#endif
   }
+
+#if PIO_USE_HDF5_MULTI_DATASET_IO
+  /* Every rank executing this op runs the identical for(vidx...) loop above
+   * with the same nvars, so every rank is guaranteed to have pushed exactly
+   * nvars entries onto each md_* array by this point. This assert is a
+   * correctness backstop (fail loudly instead of silently calling a
+   * mismatched collective), mirroring write_darray_multi_par()'s identical
+   * assert. */
+  assert(md_dset_ids.size() == static_cast<std::size_t>(nvars));
+  if(H5Dwrite_multi(static_cast<size_t>(nvars), md_dset_ids.data(), md_mem_type_ids.data(),
+                      md_mem_space_ids.data(), md_file_space_ids.data(),
+                      file->dxplid_coll, md_bufs.data()) < 0){
+    return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                   "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 "
+                   "iotype failed. The low level (HDF5) I/O library call failed to write a batch "
+                   "of %d datasets in a single H5Dwrite_multi() call (variables: %s)",
+                   nvars, pio_get_fname_from_file(file), file->pio_ncid, nvars,
+                   spio_hdf5_md_write_err_varlist(file, wcache->varids.data(), nvars).c_str());
+  }
+
+#if SPIO_HDF5_FLUSH_AFTER_COLL_WR
+  /* Flush ONCE for the whole batch, not once per variable - this changes the
+   * flush count from nvars to 1 relative to the per-variable (#else) path,
+   * which is the correct behavior for "flush after [the] collective write"
+   * when there is now one collective write instead of nvars, but is a real,
+   * deliberate behavior change worth this comment (and the commit message)
+   * stating explicitly - mirrors write_darray_multi_par()'s identical,
+   * identically-documented change. */
+  if(H5Fflush(file->hdf5_file_id, H5F_SCOPE_LOCAL) < 0){
+    H5Eprint2(H5E_DEFAULT, stderr);
+    return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                   "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 "
+                   "iotype failed. The low level (HDF5) I/O library call failed to flush after a "
+                   "batched H5Dwrite_multi() call (variables: %s)",
+                   nvars, pio_get_fname_from_file(file), file->pio_ncid,
+                   spio_hdf5_md_write_err_varlist(file, wcache->varids.data(), nvars).c_str());
+  }
+#endif
+
+  for(int i = 0; i < nvars; i++){
+    if(H5Sclose(md_file_space_ids[i]) < 0){
+      return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                     "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
+                     "The low level (HDF5) I/O library call failed to release a dataspace copied from the dataset associated with variable (%s, varid=%d)",
+                     nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, wcache->varids[i]), wcache->varids[i]);
+    }
+
+    if(H5Sclose(md_mem_space_ids[i]) < 0){
+      return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                     "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
+                     "The low level (HDF5) I/O library call failed to release a simple (or NULL) dataspace for variable (%s, varid=%d)",
+                     nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, wcache->varids[i]), wcache->varids[i]);
+    }
+  }
+#endif
 
   /* FIXME: Is this barrier needed ?
    * This op can run for either role - on the sync I/O ranks (is_async ==
@@ -998,8 +1095,29 @@ int pio_iosys_async_hdf5_write_op_add(file_desc_t *file, int nvars, int fndims,
     }
   }
 
-  /* Create async task */
-  SPIO_Util::Async_op op = {SPIO_Util::Async_op::Op_type::SPIO_ASYNC_HDF5_WRITE_OP,
+  /* Create async task
+   *
+   * Tag this op SPIO_ASYNC_HDF5_MD_WRITE_OP, instead of the plain
+   * SPIO_ASYNC_HDF5_WRITE_OP, whenever PIO_USE_HDF5_MULTI_DATASET_IO is ON -
+   * this op's wait_fn (pio_iosys_async_op_hdf5_write() ->
+   * pio_iosys_async_op_hdf5_write_impl()) batches its nvars datasets into a
+   * single H5Dwrite_multi() call in that build. A tracing label only (see
+   * spio_async_op.hpp's Op_type doc comment): nothing switches on Op_type by
+   * value other than op_type_to_string()'s logging.
+   *
+   * Deliberately NOT applied to pio_iosys_async_hdf5_rearr_write_op_add()'s
+   * own Async_op construction below: that op's wait_fn also reaches
+   * pio_iosys_async_op_hdf5_write_impl() internally (as its "write half",
+   * see pio_iosys_async_op_hdf5_rearr_write_impl()) and so batches exactly
+   * the same way when the macro is ON, but keeps its unconditional
+   * SPIO_ASYNC_HDF5_REARR_WRITE_OP tag - see this task's commit message for
+   * the full reasoning (plan review finding F1). */
+  SPIO_Util::Async_op op = {
+#if PIO_USE_HDF5_MULTI_DATASET_IO
+                            SPIO_Util::Async_op::Op_type::SPIO_ASYNC_HDF5_MD_WRITE_OP,
+#else
+                            SPIO_Util::Async_op::Op_type::SPIO_ASYNC_HDF5_WRITE_OP,
+#endif
                             static_cast<void *>(wcache),
                             pio_iosys_async_op_hdf5_write,
                             pio_async_poke_func_unavail,
