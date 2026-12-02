@@ -203,6 +203,7 @@ endif ()
 set(SCORPIO_WITH_HDF5 OFF CACHE INTERNAL "Whether SCORPIO is configured with HDF5")
 set(SCORPIO_WITH_H5Z_ZFP OFF CACHE INTERNAL "Whether SCORPIO is configured with H5Z_ZFP")
 set(SCORPIO_WITH_H5Z_BLOSC2 OFF CACHE INTERNAL "Whether SCORPIO is configured with H5Z_BLOSC2")
+set(USE_HDF5_MULTI_DATASET_IO 0)
 if (WITH_HDF5)
   find_package (HDF5 COMPONENTS HL C)
   if (HDF5_C_FOUND)
@@ -214,6 +215,36 @@ if (WITH_HDF5)
     target_include_directories (spio_default_public_options
       INTERFACE ${HDF5_C_INCLUDE_DIRS} ${HDF5_HL_INCLUDE_DIRS})
     target_link_libraries (spio_default_public_options INTERFACE ${HDF5_C_LIBRARIES} ${HDF5_HL_LIBRARIES} ${CMAKE_DL_LIBS})
+
+    # Check whether this HDF5 provides H5Dwrite_multi() (added circa HDF5 1.14),
+    # used by PIO_USE_HDF5_MULTI_DATASET_IO to batch writes to datasets sharing a
+    # decomposition into a single call. H5Dwrite_multi is an exported symbol, not
+    # a feature macro in H5pubconf.h, so use check_symbol_exists() here instead of
+    # the check_macro()/try_compile pattern used for e.g. HDF5_C_HAS_SZIP above.
+    include(CheckSymbolExists)
+    set(CMAKE_REQUIRED_INCLUDES ${HDF5_C_INCLUDE_DIRS})
+    set(CMAKE_REQUIRED_LIBRARIES ${HDF5_C_LIBRARIES})
+    # This repo's HDF5 is typically a parallel build: hdf5.h -> H5public.h includes
+    # <mpi.h> when H5_HAVE_PARALLEL is set, so the check below must also see MPI's
+    # include dirs/libraries, or it fails to COMPILE (not just fail to find the
+    # symbol), producing a false "H5Dwrite_multi not found" even when it is present.
+    # MPI_C_INCLUDE_DIRS/MPI_C_LIBRARIES are already set above by this file's own
+    # find_package (MPI REQUIRED COMPONENTS C) call.
+    list(APPEND CMAKE_REQUIRED_INCLUDES ${MPI_C_INCLUDE_DIRS})
+    list(APPEND CMAKE_REQUIRED_LIBRARIES ${MPI_C_LIBRARIES})
+    check_symbol_exists(H5Dwrite_multi "hdf5.h" HDF5_C_HAS_MULTI_DATASET)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+
+    if(PIO_USE_HDF5_MULTI_DATASET_IO)
+      if(NOT HDF5_C_HAS_MULTI_DATASET)
+        message(FATAL_ERROR "PIO_USE_HDF5_MULTI_DATASET_IO requires an HDF5 build that provides "
+                            "H5Dwrite_multi() (added circa HDF5 1.14) - the configured HDF5 does not "
+                            "declare this symbol")
+      endif()
+      message(STATUS "Using HDF5 multi-dataset I/O for writes")
+      set(USE_HDF5_MULTI_DATASET_IO 1)
+    endif()
 
     # Look for HDF5 ZFP (compression library) filter library
     set(H5Z_ZFP_USE_STATIC_LIBS ON)
@@ -256,10 +287,19 @@ if (WITH_HDF5)
   else ()
     message(STATUS "Could not find HDF5 library, disabling support for HDF5")
     set(PIO_USE_HDF5 0)
+    if(PIO_USE_HDF5_MULTI_DATASET_IO)
+      message(FATAL_ERROR "PIO_USE_HDF5_MULTI_DATASET_IO requires WITH_HDF5 to be ON "
+                          "(multi-dataset I/O is an HDF5-only write optimization), but a usable "
+                          "HDF5 library could not be found")
+    endif()
   endif ()
 else ()
   message(STATUS "Disabling support for HDF5")
   set(PIO_USE_HDF5 0)
+  if(PIO_USE_HDF5_MULTI_DATASET_IO)
+    message(FATAL_ERROR "PIO_USE_HDF5_MULTI_DATASET_IO requires WITH_HDF5 to be ON "
+                        "(multi-dataset I/O is an HDF5-only write optimization)")
+  endif()
 endif ()
 
 # We expect PnetCDF or NetCDF to be available
