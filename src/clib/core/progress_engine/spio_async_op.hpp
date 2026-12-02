@@ -28,7 +28,16 @@ class Async_op{
       SPIO_ASYNC_HDF5_REARR_WRITE_OP,
       SPIO_ASYNC_HDF5_REARR_READ_OP,
       SPIO_ASYNC_FILE_WRITE_OPS,
-      SPIO_ASYNC_FILE_CLOSE_OP
+      SPIO_ASYNC_FILE_CLOSE_OP,
+      /* Appended at the end (not immediately after SPIO_ASYNC_HDF5_WRITE_OP)
+       * so that a from-scratch build is unaffected but an incremental build
+       * against stale object files does not silently renumber every
+       * enumerator after it. Tags the plain HDF5 write op
+       * (pio_iosys_async_hdf5_write_op_add()) when PIO_USE_HDF5_MULTI_DATASET_IO
+       * is ON - a tracing label only (see op_type_to_string() below), not a
+       * behavioral dispatch key: nothing switches on Op_type by value other
+       * than that logging function. */
+      SPIO_ASYNC_HDF5_MD_WRITE_OP
     };
 
     static std::string op_type_to_string(Op_type type){
@@ -48,6 +57,7 @@ class Async_op{
         case Op_type::SPIO_ASYNC_HDF5_REARR_READ_OP : return "SPIO_ASYNC_HDF5_REARR_READ_OP";
         case Op_type::SPIO_ASYNC_FILE_WRITE_OPS : return "SPIO_ASYNC_FILE_WRITE_OPS";
         case Op_type::SPIO_ASYNC_FILE_CLOSE_OP : return "SPIO_ASYNC_FILE_CLOSE_OP";
+        case Op_type::SPIO_ASYNC_HDF5_MD_WRITE_OP : return "SPIO_ASYNC_HDF5_MD_WRITE_OP";
         default : return UNKNOWN_OP;
       }
     }
