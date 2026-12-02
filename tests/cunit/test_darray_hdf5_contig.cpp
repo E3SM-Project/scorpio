@@ -412,17 +412,24 @@ static int test_write_read_hdf5_dtconv(int iosysid, int my_rank, int ntasks)
 /* ===========================================================================
  * Task 2: HDF5 multi-dataset I/O write support (write_darray_multi_par())
  *
- * These tests all route through write_darray_multi_par() directly (via
- * PIOc_write_darray_multi() -> PIOc_write_darray_multi_impl()): with
- * PIO_USE_ASYNC_WR_THREAD off (required for this binary's build, since this
- * batch of tests is specifically about the synchronous write path, not the
- * async write thread pool's own HDF5 write path that Task 3 covers), the
- * HDF5/HDF5C case in PIOc_write_darray_multi_impl() calls
- * write_darray_multi_par() unconditionally. They must all pass identically
- * whether PIO_USE_HDF5_MULTI_DATASET_IO is OFF (the pre-existing, unbatched,
- * one-H5Dwrite()-per-variable path) or ON (the new H5Dwrite_multi() batched
- * path) - that is the whole point: these are correctness tests for the
- * *data*, exercised against two different internal implementations.
+ * These tests all go through PIOc_write_darray_multi() ->
+ * PIOc_write_darray_multi_impl(), whose HDF5/HDF5C case routes to
+ * write_darray_multi_par() (the synchronous write path this task modifies)
+ * or to pio_iosys_async_hdf5_write_op_add() (the async write-thread path
+ * Task 3 modifies) depending on this binary's PIO_USE_ASYNC_WR_THREAD
+ * setting and the file's runtime file->uses_async_io - NOT unconditionally
+ * on the sync path, and NOT on whether this test file was built with
+ * PIO_USE_ASYNC_WR_THREAD off (final-review fix wave, Minor #10: an earlier
+ * version of this comment incorrectly asserted the sync path was always
+ * taken). These tests are unconditional (not #if-guarded on
+ * PIO_USE_ASYNC_WR_THREAD), so in an ASYNC_WR_THREAD=ON build they exercise
+ * the async path instead - harmless, and arguably bonus coverage, but worth
+ * knowing which function is actually under test for a given build. They must
+ * all pass identically whether PIO_USE_HDF5_MULTI_DATASET_IO is OFF (the
+ * pre-existing, unbatched, one-H5Dwrite()-per-variable path) or ON (the new
+ * H5Dwrite_multi() batched path) - that is the whole point: these are
+ * correctness tests for the *data*, exercised against two different internal
+ * implementations.
  * ===========================================================================
  */
 
@@ -579,6 +586,155 @@ static int test_write_multi_dataset_nvars1(int iosysid, int my_rank, int ntasks)
   return test_write_multi_dataset_nvarsN(iosysid, my_rank, ntasks, NVARS1, "nvars1");
 }
 
+#define DTYPE_CONV_NVARS 3
+
+/* Final-review fix wave, Important Finding #1: every one of this plan's new
+ * tests above uses PIO_INT variables over a PIO_INT decomposition, so
+ * DTConverter::convert()'s actual type-conversion branch
+ * ("!H5Tequal(mem_type_id, file_var_ntype_id)" in write_darray_multi_par())
+ * was never exercised with nvars > 1 through the batched path. Holding nvars
+ * separate wbuf pointers (potentially from DTConverter::convert()) alive
+ * simultaneously until the single H5Dwrite_multi() call is safe TODAY only
+ * because DTConverter::convert() bget()s a fresh buffer on every call rather
+ * than reusing a per-ncid/per-type scratch buffer (see the comment at the
+ * md_bufs.push_back() call site in write_darray_multi_par()) - if that
+ * implementation detail ever changes, a batched write of same-typed
+ * variables needing conversion would silently write the last variable's
+ * converted data into every variable's slot, and this test suite would stay
+ * green without this test.
+ *
+ * Modeled on test_write_read_hdf5_dtconv() above (this file's only
+ * pre-existing dtype-conversion test, single-variable), extended to
+ * nvars > 1: decomposition type PIO_DOUBLE, file variable type PIO_FLOAT (a
+ * genuine PIO-type mismatch, forcing DTConverter::convert() on every
+ * variable in the batch), with distinct per-variable values so a
+ * cross-contamination bug - e.g. variable 2's converted buffer ending up
+ * written into variable 1's dataset - is caught by the per-variable value
+ * assertion below. Values are small integers exactly representable in both
+ * PIO_DOUBLE and PIO_FLOAT, so any readback mismatch indicates
+ * cross-contamination, not float precision loss. */
+static int test_write_multi_dataset_dtype_conv(int iosysid, int my_rank, int ntasks)
+{
+  int ret;
+  int ioid;
+  int ncid, ncid2;
+  int dimid;
+  int format = PIO_IOTYPE_HDF5;
+  char filename[PIO_MAX_NAME + 1];
+  char varname[PIO_MAX_NAME + 1];
+  int rearranger = PIO_REARR_CONTIG;
+  int varids[DTYPE_CONV_NVARS];
+
+  const int gdimlen[NDIM1] = { MAPLEN_PER_RANK * ntasks };
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+
+  /* Decomposition type: PIO_DOUBLE */
+  if ((ret = PIOc_init_decomp(iosysid, PIO_DOUBLE, NDIM1, gdimlen, MAPLEN_PER_RANK,
+                              compmap.data(), &ioid, rearranger, NULL, NULL)))
+    return ret;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_multi_dtype_conv.nc", TEST_NAME);
+
+  if ((ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "x", (PIO_Offset)gdimlen[0], &dimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  /* Variable type in the file: PIO_FLOAT - different from the
+   * decomposition's PIO_DOUBLE, so every variable's write forces
+   * DTConverter::convert(). */
+  for(int v = 0; v < DTYPE_CONV_NVARS; v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_dtype_conv_%d", VAR_NAME, v);
+    if ((ret = PIOc_def_var(ncid, varname, PIO_FLOAT, NDIM1, &dimid, &varids[v]))){
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  if ((ret = PIOc_enddef(ncid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  std::vector<double> wdata(DTYPE_CONV_NVARS * MAPLEN_PER_RANK);
+  for(int v = 0; v < DTYPE_CONV_NVARS; v++){
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[v * MAPLEN_PER_RANK + i] = 1000.0 * v + 100.0 * my_rank + i;
+    }
+  }
+
+  /* fillvalue must NOT be NULL for a CONTIG decomposition - see the
+   * (pre-existing, out of this task's scope) note in
+   * test_write_multi_dataset_nvarsN() above. */
+  std::vector<float> fillvalue_flat(DTYPE_CONV_NVARS, 0.0f);
+
+  if ((ret = PIOc_write_darray_multi(ncid, varids, ioid, DTYPE_CONV_NVARS,
+                                     (PIO_Offset) MAPLEN_PER_RANK, wdata.data(),
+                                     NULL, (const void **) fillvalue_flat.data(), false))){
+    LOG_RANK0(my_rank, "FAIL: PIOc_write_darray_multi() failed (dtype_conv), ret = %d\n", ret);
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_closefile(ncid))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_openfile(iosysid, &ncid2, &format, filename, PIO_NOWRITE))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  int cmp_ret = PIO_NOERR;
+  for(int v = 0; v < DTYPE_CONV_NVARS; v++){
+    int varid;
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_dtype_conv_%d", VAR_NAME, v);
+    if ((ret = PIOc_inq_varid(ncid2, varname, &varid))){
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    std::vector<double> rdata(MAPLEN_PER_RANK, -1.0);
+    if ((ret = PIOc_read_darray(ncid2, varid, ioid, MAPLEN_PER_RANK, rdata.data()))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_read_darray() failed (dtype_conv, v=%d), ret = %d\n", v, ret);
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      double expected = 1000.0 * v + 100.0 * my_rank + i;
+      if(rdata[i] != expected){
+        LOG_RANK0(my_rank, "FAIL: dtype_conv, v=%d, rdata[%d] (%f) != expected (%f) - possible "
+                  "cross-contamination between variables in the batched H5Dwrite_multi() call\n",
+                  v, i, rdata[i], expected);
+        cmp_ret = PIO_EINTERNAL;
+      }
+    }
+  }
+
+  ret = PIOc_closefile(ncid2);
+  if(cmp_ret == PIO_NOERR) cmp_ret = ret;
+
+  int free_ret = PIOc_freedecomp(iosysid, ioid);
+  if(cmp_ret == PIO_NOERR) cmp_ret = free_ret;
+
+  return cmp_ret;
+}
+
 #define MIXED_COMPRESSION_NVARS 2
 #define MIXED_COMPRESSION_COMPRESSED_VAR_NAME "compress_var"
 /* This name must match this test binary's configured
@@ -701,6 +857,73 @@ static int test_write_multi_dataset_mixed_compression(int iosysid, int my_rank, 
               "(0x40 = H5D_MPIO_PARALLEL_FILTERED_WRITES_DISABLED)\n",
               TEST_NAME, my_rank, (int) io_mode_ret, (int) io_mode,
               (int) cause_ret, (unsigned) local_cause, (unsigned) global_cause);
+    }
+  }
+
+  /* Final-review fix wave, Minor #6: this test's name and purpose promise a
+   * MIXED batch (one compressed, one uncompressed dataset in the SAME
+   * H5Dwrite_multi() call) - but that only actually happens when this
+   * build's HDF5_USE_COMPRESSION CMake option and a matching
+   * SPIO_OVERRIDE_HDF5_COMPRESSION_VNAME_REGEX were both set at configure
+   * time (see the doc comment on MIXED_COMPRESSION_UNCOMPRESSED_VAR_NAME
+   * above). Without them, every variable here ends up uncompressed and the
+   * test still reports PASS, silently testing an all-uncompressed batch
+   * instead of the mixed one its name claims. Self-check: query each
+   * dataset's creation property list directly via the HDF5 API
+   * (H5Dget_create_plist()/H5Pget_nfilters(), not inferred from the
+   * HDF5_USE_COMPRESSION macro itself, which only says what this build
+   * requested, not what was actually applied per-variable via the regex
+   * override) and report loudly via LOG_RANK0 - this file's convention for a
+   * clear, visible notice - if the batch did not turn out to be genuinely
+   * mixed, so a run in a non-compression-enabled build is honest about what
+   * it actually tested. */
+  {
+    file_desc_t *file = NULL;
+    if ((pio_get_file(ncid, &file) == PIO_NOERR) && file && file->iosystem &&
+        file->iosystem->io_comm_info->is_sync_io_proc()){
+      bool saw_filtered = false, saw_unfiltered = false;
+      bool nfilters_query_ok = true;
+      for(int v = 0; v < MIXED_COMPRESSION_NVARS; v++){
+        hid_t dcpl_id = H5Dget_create_plist(file->hdf5_vars[varids[v]].hdf5_dataset_id);
+        if (dcpl_id == H5I_INVALID_HID){
+          LOG_RANK0(my_rank, "test_write_multi_dataset_mixed_compression: WARNING: "
+                    "H5Dget_create_plist() failed for variable %s - cannot confirm "
+                    "whether this batch was genuinely mixed (compressed + uncompressed)\n",
+                    varnames[v]);
+          nfilters_query_ok = false;
+          continue;
+        }
+        int nfilters = H5Pget_nfilters(dcpl_id);
+        H5Pclose(dcpl_id);
+        if (nfilters < 0){
+          LOG_RANK0(my_rank, "test_write_multi_dataset_mixed_compression: WARNING: "
+                    "H5Pget_nfilters() failed for variable %s - cannot confirm "
+                    "whether this batch was genuinely mixed (compressed + uncompressed)\n",
+                    varnames[v]);
+          nfilters_query_ok = false;
+          continue;
+        }
+        if (nfilters > 0) saw_filtered = true;
+        else saw_unfiltered = true;
+      }
+      if (nfilters_query_ok && !(saw_filtered && saw_unfiltered)){
+        LOG_RANK0(my_rank, "test_write_multi_dataset_mixed_compression: WARNING: this "
+                  "batch was NOT genuinely mixed (saw_filtered=%d, saw_unfiltered=%d) - "
+                  "this build was likely not configured with both HDF5_USE_COMPRESSION=ON "
+                  "and a SPIO_OVERRIDE_HDF5_COMPRESSION_VNAME_REGEX excluding '%s', so this "
+                  "run is only exercising an all-%s batch through H5Dwrite_multi(), NOT the "
+                  "mixed compressed+uncompressed scenario this test's name promises. The "
+                  "correctness assertions below still apply to whatever batch was actually "
+                  "written, but this specific scenario was not verified by this run.\n",
+                  (int) saw_filtered, (int) saw_unfiltered,
+                  MIXED_COMPRESSION_UNCOMPRESSED_VAR_NAME,
+                  saw_filtered ? "compressed" : "uncompressed");
+      }
+      else if (nfilters_query_ok){
+        LOG_RANK0(my_rank, "test_write_multi_dataset_mixed_compression: confirmed genuinely "
+                  "mixed batch (at least one filtered and one unfiltered dataset in the same "
+                  "H5Dwrite_multi() call)\n");
+      }
     }
   }
 
@@ -1446,6 +1669,20 @@ int main(int argc, char **argv)
     if ((ret = test_write_multi_dataset_nvars1(iosysid, my_rank, ntasks)))
     {
       LOG_RANK0(my_rank, "test_write_multi_dataset_nvars1() FAILED, ret = %d\n", ret);
+      num_errors++;
+    }
+
+    if ((ret = finalize_iosys(iosysid)))
+      return ret;
+
+    if ((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                   PIO_REARR_CONTIG, &iosysid)))
+      return ret;
+
+    printf("%d running test_write_multi_dataset_dtype_conv()\n", my_rank);
+    if ((ret = test_write_multi_dataset_dtype_conv(iosysid, my_rank, ntasks)))
+    {
+      LOG_RANK0(my_rank, "test_write_multi_dataset_dtype_conv() FAILED, ret = %d\n", ret);
       num_errors++;
     }
 
