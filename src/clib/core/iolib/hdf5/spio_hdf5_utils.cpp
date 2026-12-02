@@ -2082,4 +2082,25 @@ PIO_Offset spio_hdf5_get_dim_chunk_sz_from_chunk_info(const std::string &dim_nam
 
   return 0;
 }
+
+/* Build a comma-separated "name(varid)" list for varids[0..nvars-1], for use
+ * in error messages reported by a multi-dataset HDF5 I/O call that spans
+ * more than one variable (e.g. H5Dwrite_multi(), or its enclosing flush) -
+ * see the declaration in spio_hdf5_utils.hpp for why this is shared (not
+ * static).
+ */
+std::string spio_hdf5_md_write_err_varlist(file_desc_t *file, const int *varids, int nvars)
+{
+  assert(file && varids && (nvars > 0));
+
+  std::ostringstream oss;
+  for(int i = 0; i < nvars; i++){
+    if(i > 0){
+      oss << ", ";
+    }
+    oss << pio_get_vname_from_file(file, varids[i]) << "(" << varids[i] << ")";
+  }
+
+  return oss.str();
+}
 #endif
