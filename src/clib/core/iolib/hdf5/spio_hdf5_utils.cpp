@@ -2088,7 +2088,16 @@ PIO_Offset spio_hdf5_get_dim_chunk_sz_from_chunk_info(const std::string &dim_nam
  * more than one variable (e.g. H5Dwrite_multi(), or its enclosing flush) -
  * see the declaration in spio_hdf5_utils.hpp for why this is shared (not
  * static).
+ *
+ * Guarded on PIO_USE_HDF5_MULTI_DATASET_IO (in addition to the enclosing
+ * _HDF5 guard) since its only two callers - write_darray_multi_par()
+ * (pio_darray_int.cpp) and pio_iosys_async_op_hdf5_write_impl()
+ * (spio_async_hdf5_utils.cpp) - are themselves only compiled when that
+ * feature is on; without this, the function would be dead code compiled
+ * (unused) into every HDF5-enabled build regardless of whether multi-dataset
+ * I/O was requested (final-review fix wave, Minor #11).
  */
+#if PIO_USE_HDF5_MULTI_DATASET_IO
 std::string spio_hdf5_md_write_err_varlist(file_desc_t *file, const int *varids, int nvars)
 {
   assert(file && varids && (nvars > 0));
@@ -2103,4 +2112,5 @@ std::string spio_hdf5_md_write_err_varlist(file_desc_t *file, const int *varids,
 
   return oss.str();
 }
+#endif /* PIO_USE_HDF5_MULTI_DATASET_IO */
 #endif

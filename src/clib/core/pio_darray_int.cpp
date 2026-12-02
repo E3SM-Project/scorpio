@@ -9,6 +9,7 @@
  */
 
 #include <limits.h>
+#include <vector>
 #include <pio_config.h>
 #include <pio.h>
 #include <pio_internal.h>

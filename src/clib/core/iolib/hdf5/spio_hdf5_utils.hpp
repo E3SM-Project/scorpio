@@ -85,8 +85,15 @@ int spio_hdf5_get_unlimited_dimlen(iosystem_desc_t *ios, file_desc_t *file,
  * (write_darray_multi_par(), pio_darray_int.cpp) and the asynchronous write
  * thread's HDF5 write path (pio_iosys_async_op_hdf5_write_impl(),
  * spio_async_hdf5_utils.cpp) use it.
+ *
+ * Guarded on PIO_USE_HDF5_MULTI_DATASET_IO: both callers only exist when
+ * that feature is on, so this declaration (and its definition in
+ * spio_hdf5_utils.cpp) are gated the same way to avoid compiling unused code
+ * into every HDF5-enabled build (final-review fix wave, Minor #11).
  */
+#if PIO_USE_HDF5_MULTI_DATASET_IO
 std::string spio_hdf5_md_write_err_varlist(file_desc_t *file, const int *varids, int nvars);
+#endif /* PIO_USE_HDF5_MULTI_DATASET_IO */
 
 /* Inline functions */
 inline hid_t spio_nc_type_to_hdf5_type(nc_type xtype)
