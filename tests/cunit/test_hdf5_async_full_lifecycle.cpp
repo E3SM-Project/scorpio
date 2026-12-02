@@ -110,6 +110,12 @@
  *      pio_iosys_async_op_hdf5_write_impl()), confirming the batching
  *      change works correctly when reached via that second caller too, not
  *      just the plain write op (scenario 22).
+ *  26. test_hdf5_md_write_async_dtype_conv (final-review fix wave, Important
+ *      Finding #1) - 3 variables sharing one (BOX) decomposition of
+ *      PIO_DOUBLE, written as PIO_FLOAT file variables through the plain
+ *      async write op, forcing DTConverter::convert() on every variable in
+ *      the batched H5Dwrite_multi() call - the async-path counterpart of
+ *      test_write_multi_dataset_dtype_conv() (test_darray_hdf5_contig.cpp).
  *
  * This file adds tests only - it does not change any production code.
  *
@@ -3607,6 +3613,139 @@ static int test_hdf5_md_write_async_multivar(MPI_Comm test_comm, int my_rank, in
 }
 
 /* ------------------------------------------------------------------------
+ * Scenario 26 (final-review fix wave, Important Finding #1 - the async-path
+ * equivalent): 3 variables sharing one (BOX) decomposition of PIO_DOUBLE,
+ * written into the file as PIO_FLOAT variables - a genuine PIO-type mismatch -
+ * through the plain async write op (same dispatch as scenario 22 above),
+ * forcing DTConverter::convert() on every variable in the batched
+ * H5Dwrite_multi() call on the async path. Modeled on
+ * test_hdf5_md_write_async_multivar() above (same BOX rearranger, to avoid
+ * SUBSET's pre-existing out-of-scope SEGV on this file's disjoint-procs
+ * topology - see that scenario's doc comment) and on
+ * test_write_multi_dataset_dtype_conv() (test_darray_hdf5_contig.cpp, the
+ * sync-path equivalent of this same finding). Values are small integers
+ * exactly representable in both PIO_DOUBLE and PIO_FLOAT, so any readback
+ * mismatch indicates cross-contamination between variables in the batch, not
+ * float precision loss.
+ * ------------------------------------------------------------------------ */
+#define MD_ASYNC_DTYPE_CONV_NVARS 3
+
+static int test_hdf5_md_write_async_dtype_conv(MPI_Comm test_comm, int my_rank, int ntasks)
+{
+  int ret = PIO_NOERR;
+  int iosysid = -1, ioid = -1;
+  char filename[PIO_MAX_NAME + 1];
+  const int gdimlen = MAPLEN_PER_RANK * ntasks;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_md_async_dtype_conv.nc", TEST_NAME);
+
+  if((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                PIO_REARR_BOX, &iosysid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_dtype_conv() FAILED: "
+      "PIOc_Init_Intracomm() returned %d\n", ret);
+    return ret;
+  }
+
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+
+  /* Decomposition type: PIO_DOUBLE (not init_test_decomp() above, which
+   * hardcodes PIO_INT - this scenario needs a decomposition type that
+   * genuinely differs from the file variable type below). */
+  if((ret = PIOc_init_decomp(iosysid, PIO_DOUBLE, NDIM1, &gdimlen, MAPLEN_PER_RANK,
+                             compmap.data(), &ioid, PIO_REARR_BOX, NULL, NULL))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_dtype_conv() FAILED: "
+      "PIOc_init_decomp() returned %d\n", ret);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  int nerrs = 0;
+  int ncid = -1, dimid = -1;
+  int varids[MD_ASYNC_DTYPE_CONV_NVARS] = {-1, -1, -1};
+  char varname[PIO_MAX_NAME + 1];
+  int format = PIO_IOTYPE_HDF5;
+
+  ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER);
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, DIM_NAME, (PIO_Offset) gdimlen, &dimid); }
+  /* Variable type in the file: PIO_FLOAT - different from the
+   * decomposition's PIO_DOUBLE, forcing DTConverter::convert() on every
+   * variable in the batch. */
+  for(int v = 0; (ret == PIO_NOERR) && (v < MD_ASYNC_DTYPE_CONV_NVARS); v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_md_dtype_conv_%d", VAR_NAME, v);
+    ret = PIOc_def_var(ncid, varname, PIO_FLOAT, NDIM1, &dimid, &varids[v]);
+  }
+  if(ret == PIO_NOERR){ ret = PIOc_enddef(ncid); }
+
+  if(ret != PIO_NOERR){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_dtype_conv() FAILED: "
+      "create/def/enddef returned %d\n", ret);
+    if(ncid >= 0){ PIOc_closefile(ncid); }
+    PIOc_freedecomp(iosysid, ioid);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  std::vector<double> wdata(MD_ASYNC_DTYPE_CONV_NVARS * MAPLEN_PER_RANK);
+  for(int v = 0; v < MD_ASYNC_DTYPE_CONV_NVARS; v++){
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[v * MAPLEN_PER_RANK + i] = 1000.0 * v + 100.0 * my_rank + i;
+    }
+  }
+
+  /* fillvalue must NOT be NULL here - see test_hdf5_md_write_async_multivar()'s
+   * doc comment above for why BOX's needsfill is observed true even for this
+   * dense compmap. This decomposition has no actual holes, so the
+   * fillvalue's value is never observed in the output. */
+  std::vector<float> fillvalue_flat(MD_ASYNC_DTYPE_CONV_NVARS, 0.0f);
+  if((ret = PIOc_write_darray_multi(ncid, varids, ioid, MD_ASYNC_DTYPE_CONV_NVARS,
+                                    (PIO_Offset) MAPLEN_PER_RANK, wdata.data(),
+                                    NULL, (const void **) fillvalue_flat.data(), false))){
+    fprintf(stderr, "test_hdf5_md_write_async_dtype_conv() FAILED (rank %d): "
+      "PIOc_write_darray_multi() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  if((ret = PIOc_sync(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_dtype_conv() FAILED (rank %d): "
+      "PIOc_sync() returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  for(int v = 0; v < MD_ASYNC_DTYPE_CONV_NVARS; v++){
+    std::vector<double> rdata(MAPLEN_PER_RANK, -1.0);
+    if((ret = PIOc_read_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+      fprintf(stderr, "test_hdf5_md_write_async_dtype_conv() FAILED (rank %d): "
+        "PIOc_read_darray(var %d) returned %d\n", my_rank, v, ret);
+      nerrs++;
+      continue;
+    }
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      double expected = 1000.0 * v + 100.0 * my_rank + i;
+      if(rdata[i] != expected){
+        fprintf(stderr, "test_hdf5_md_write_async_dtype_conv() FAILED (rank %d): "
+          "var %d rdata[%d] (%f) != expected (%f) - possible cross-contamination "
+          "between variables in the batched H5Dwrite_multi() call\n",
+          my_rank, v, i, rdata[i], expected);
+        nerrs++;
+        break;
+      }
+    }
+  }
+
+  PIOc_closefile(ncid);
+  PIOc_freedecomp(iosysid, ioid);
+  finalize_iosys(iosysid);
+
+  if(my_rank == 0){
+    remove(filename);
+  }
+
+  return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
+}
+
+/* ------------------------------------------------------------------------
  * Scenario 23: a SUBSET-rearranger decomposition with needsfill == true
  * (holes: every MD_ASYNC_FILL_MASK_OFFSET-th global index is omitted from
  * every rank's compmap), 2 variables, confirming the DARRAY_FILL dispatch
@@ -4207,6 +4346,9 @@ int main(int argc, char **argv)
 #if PIO_USE_ASYNC_WR_THREAD && PIO_USE_HDF5_MULTI_DATASET_IO
     RUN_SCENARIO(test_hdf5_md_write_async_multivar(test_comm, my_rank, ntasks),
                  "test_hdf5_md_write_async_multivar");
+
+    RUN_SCENARIO(test_hdf5_md_write_async_dtype_conv(test_comm, my_rank, ntasks),
+                 "test_hdf5_md_write_async_dtype_conv");
 
     RUN_SCENARIO(test_hdf5_md_write_async_fillvalue(test_comm, my_rank, ntasks),
                  "test_hdf5_md_write_async_fillvalue");
