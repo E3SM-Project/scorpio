@@ -11,6 +11,7 @@
 #include "pio_rearr_utils.hpp"
 #include "spio_dbg_utils.hpp"
 #include "spio_gptl_utils.hpp"
+#include "spio_type_utils.hpp"
 
 namespace SPIO_Util{
   template<typename CIter, typename Iter>
@@ -60,7 +61,7 @@ int SPIO::DataRearr::Contig_rearr::init(int pio_type,
   assert(ndims > 0);
 
   lcompmap_sz_ = compmap_sz;
-  gdecomp_sz_ = std::accumulate(gdimlen, gdimlen + ndims, 1, std::multiplies<int>());
+  gdecomp_sz_ = std::accumulate(gdimlen, gdimlen + ndims, static_cast<PIO_Offset>(1), std::multiplies<PIO_Offset>());
   std::copy(gdimlen, gdimlen + ndims, std::back_inserter(gdimlen_));
   dim_chunk_sz_.resize(ndims);
   dim_chunk_sz_[ndims - 1] = 1;
@@ -661,6 +662,9 @@ int SPIO::DataRearr::Contig_rearr::aggregate_compmap(const PIO_Offset *lcompmap,
                                       non_fval_lcompmap_sz, non_fval_lcompmap_counts, non_fval_lcompmap_displs);
 
   //std::cout << "DBG: non_fval_lcompmap_sz = " << non_fval_lcompmap_sz << "\n" << std::flush;
+
+  assert(SPIO_Util::int_in_range<int>(non_fval_lcompmap_sz));
+
   int non_fval_lcompmap_sz_int = static_cast<int>(non_fval_lcompmap_sz);
   ret = MPI_Gather(&non_fval_lcompmap_sz_int, 1, MPI_INT, gcompmap_counts.data(), 1, MPI_INT, 0, agg_comm_);
   if(ret != MPI_SUCCESS){
@@ -669,7 +673,7 @@ int SPIO::DataRearr::Contig_rearr::aggregate_compmap(const PIO_Offset *lcompmap,
   }
 
   if(is_agg_root_){
-    int total_agg_compmap_sz = std::accumulate(gcompmap_counts.cbegin(), gcompmap_counts.cend(), 0); 
+    std::size_t total_agg_compmap_sz = std::accumulate(gcompmap_counts.cbegin(), gcompmap_counts.cend(), static_cast<std::size_t>(0));
     gcompmap.resize(total_agg_compmap_sz);
 
     /* Calculate the displacements for local compmaps in the global compmap, gcompmap */
@@ -677,7 +681,7 @@ int SPIO::DataRearr::Contig_rearr::aggregate_compmap(const PIO_Offset *lcompmap,
     int elem_type_sz = this->elem_mpi_type_sz_;
     agg_data_byte_displs_.resize(gcompmap_displs.size());
     std::transform(gcompmap_displs.cbegin(), gcompmap_displs.cend(), agg_data_byte_displs_.begin(),
-      [elem_type_sz](int i) { return i * elem_type_sz; } );
+      [elem_type_sz](int i) { assert(SPIO_Util::int_in_range<int>(static_cast<PIO_Offset>(i) * elem_type_sz)); return i * elem_type_sz; } );
   }
 
   /* Gather local compmaps */
@@ -1219,9 +1223,10 @@ int SPIO::DataRearr::Contig_rearr::init_rearr_send_types(
        * we can send a contiguous chunk/block of data */
       /* Accumulate counts from all regions to get the total size of the contiguous chunk/block
        * of data to send to this process, i */
+      assert(SPIO_Util::int_in_range<int>(data_idx));
       int data_ranki_idx = static_cast<int>(data_idx);
       int nregions = nregion_infos_sent[i] / 2;
-      int nelems = 0;
+      PIO_Offset nelems = 0;
       /* Add the counts for all regions to get the total elements, nelems, sent to proc i */
       for(int i = 0; i < nregions; i++, displs_counts_sent_idx += 2){
         assert(displs_counts_sent_idx < displs_counts_sent.size());
@@ -1231,18 +1236,22 @@ int SPIO::DataRearr::Contig_rearr::init_rearr_send_types(
       data_idx += nelems;
 
       MPI_Datatype stype;
-      ret = MPI_Type_contiguous(nelems, elem_mpi_type_, &stype);
+      assert(SPIO_Util::int_in_range<int>(nelems));
+      ret = MPI_Type_contiguous(static_cast<int>(nelems), elem_mpi_type_, &stype);
       if(ret == MPI_SUCCESS){
         ret = MPI_Type_commit(&stype);
       }
     
       if(ret != MPI_SUCCESS){
         return pio_err(ios_, NULL, ret, __FILE__, __LINE__,
-          "Internal error while initializing PIO_REARR_CONTIG. Unable to create MPI contig datatype (nelems=%d, sz =%lld) for sending data for data rearrangement (iosysid=%d)", nelems, static_cast<unsigned long long int>(nelems * elem_mpi_type_sz_), ios_->iosysid);
+          "Internal error while initializing PIO_REARR_CONTIG. Unable to create MPI contig datatype (nelems=%lld, sz =%lld) for sending data for data rearrangement (iosysid=%d)", static_cast<unsigned long long int>(nelems), static_cast<unsigned long long int>(nelems * elem_mpi_type_sz_), ios_->iosysid);
       }
        
       rearr_alltoall_info_.scounts.push_back(1);
-      rearr_alltoall_info_.sdispls.push_back(data_ranki_idx * elem_mpi_type_sz_);
+
+      PIO_Offset ranki_displ = static_cast<PIO_Offset>(data_ranki_idx) * elem_mpi_type_sz_;
+      assert(SPIO_Util::int_in_range<int>(ranki_displ));
+      rearr_alltoall_info_.sdispls.push_back(static_cast<int>(ranki_displ));
       rearr_alltoall_info_.stypes.push_back(stype);
     }
     else{
@@ -1289,8 +1298,11 @@ int SPIO::DataRearr::Contig_rearr::init_rearr_recvd_types(
       displs.reserve(nregions);
       counts.reserve(nregions);
       /* Parse all the regions recvd from rank i and find the displs/counts for each region */
-      int nelems = 0;
+      PIO_Offset nelems = 0;
       for(int i = 0; i < nregions; i++, displs_counts_recvd_idx += 2){
+        assert(SPIO_Util::int_in_range<int>(displs_counts_recvd[displs_counts_recvd_idx]));
+        assert(SPIO_Util::int_in_range<int>(displs_counts_recvd[displs_counts_recvd_idx + 1]));
+
         displs.push_back(displs_counts_recvd[displs_counts_recvd_idx]);
         counts.push_back(displs_counts_recvd[displs_counts_recvd_idx + 1]);
         nelems += displs_counts_recvd[displs_counts_recvd_idx + 1];
@@ -1306,7 +1318,7 @@ int SPIO::DataRearr::Contig_rearr::init_rearr_recvd_types(
       }
       if(ret != MPI_SUCCESS){
         return pio_err(ios_, NULL, ret, __FILE__, __LINE__,
-          "Internal error while initializing PIO_REARR_CONTIG. Unable to create MPI indexed datatype (nelems=%d, nregions = %d, sz =%lld) for sending data for data rearrangement (iosysid=%d)", nelems, nregions, static_cast<unsigned long long int>(nelems * elem_mpi_type_sz_), ios_->iosysid);
+          "Internal error while initializing PIO_REARR_CONTIG. Unable to create MPI indexed datatype (nelems=%lld, nregions = %d, sz =%lld) for sending data for data rearrangement (iosysid=%d)", static_cast<unsigned long long int>(nelems), nregions, static_cast<unsigned long long int>(nelems * elem_mpi_type_sz_), ios_->iosysid);
       }
        
       rearr_alltoall_info_.rcounts.push_back(1);
