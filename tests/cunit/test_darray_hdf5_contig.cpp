@@ -10,10 +10,13 @@
 
 #include <vector>
 #include <numeric>
+#include <cstdio>
+#include <cstdint>
 
 #include "pio.h"
 #include "pio_tests.h"
 #include "pio_internal.h"
+#include "spio_iosys_utils.hpp"
 
 #if PIO_USE_ASYNC_WR_THREAD
 #include "spio_async_hdf5_utils.hpp"
@@ -406,6 +409,704 @@ static int test_write_read_hdf5_dtconv(int iosysid, int my_rank, int ntasks)
   return cmp_ret;
 }
 
+/* ===========================================================================
+ * Task 2: HDF5 multi-dataset I/O write support (write_darray_multi_par())
+ *
+ * These tests all route through write_darray_multi_par() directly (via
+ * PIOc_write_darray_multi() -> PIOc_write_darray_multi_impl()): with
+ * PIO_USE_ASYNC_WR_THREAD off (required for this binary's build, since this
+ * batch of tests is specifically about the synchronous write path, not the
+ * async write thread pool's own HDF5 write path that Task 3 covers), the
+ * HDF5/HDF5C case in PIOc_write_darray_multi_impl() calls
+ * write_darray_multi_par() unconditionally. They must all pass identically
+ * whether PIO_USE_HDF5_MULTI_DATASET_IO is OFF (the pre-existing, unbatched,
+ * one-H5Dwrite()-per-variable path) or ON (the new H5Dwrite_multi() batched
+ * path) - that is the whole point: these are correctness tests for the
+ * *data*, exercised against two different internal implementations.
+ * ===========================================================================
+ */
+
+/* Shared body for test_write_multi_dataset_nvars3()/test_write_multi_dataset_nvars1()
+ * (Step 1 and Step 3): nvars integer variables sharing one 1D CONTIG
+ * decomposition, written in a single PIOc_write_darray_multi() call, each
+ * getting a distinct, rank-and-variable-dependent value pattern, then read
+ * back (one variable at a time, via the normal single-variable
+ * PIOc_read_darray()) and checked for an exact match. nvars == 1 (Step 3)
+ * specifically confirms the batched (ON) path's H5Dwrite_multi(1, ...) call
+ * works correctly with single-element arrays, rather than needing - or
+ * accidentally relying on - any nvars == 1 special case.
+ */
+static int test_write_multi_dataset_nvarsN(int iosysid, int my_rank, int ntasks,
+                                            int nvars, const char *fname_suffix)
+{
+  int ret;
+  int ioid;
+  int ncid, ncid2;
+  int dimid;
+  int format = PIO_IOTYPE_HDF5;
+  char filename[PIO_MAX_NAME + 1];
+  char varname[PIO_MAX_NAME + 1];
+  int rearranger = PIO_REARR_CONTIG;
+  std::vector<int> varids(nvars);
+
+  const int gdimlen[NDIM1] = { MAPLEN_PER_RANK * ntasks };
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+
+  if ((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, gdimlen, MAPLEN_PER_RANK,
+                              compmap.data(), &ioid, rearranger, NULL, NULL)))
+    return ret;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_multi_%s.nc", TEST_NAME, fname_suffix);
+
+  if ((ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "x", (PIO_Offset)gdimlen[0], &dimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  for(int v = 0; v < nvars; v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_%s_%d", VAR_NAME, fname_suffix, v);
+    if ((ret = PIOc_def_var(ncid, varname, PIO_INT, NDIM1, &dimid, &varids[v]))){
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  if ((ret = PIOc_enddef(ncid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  std::vector<int> wdata(nvars * MAPLEN_PER_RANK);
+  for(int v = 0; v < nvars; v++){
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[v * MAPLEN_PER_RANK + i] = 1000 * v + 100 * my_rank + i;
+    }
+  }
+
+  /* fillvalue must NOT be NULL here: this decomposition's io_desc_info_t has
+   * rearranger == PIO_REARR_CONTIG, and init_iodesc_contig_rearr_fields()
+   * (pioc.cpp) unconditionally sets desc_info.needsfill = true for CONTIG
+   * (its own FIXME admits this is overly conservative - "we only need
+   * fillvalues when the total decomp map size is less than var size"), so
+   * PIOc_write_darray_multi_impl()'s needsfill-prefill block
+   * (pio_darray.cpp, guarded by "needsfill && (BOX || CONTIG)") always
+   * dereferences fillvalue for a CONTIG decomposition, with no actual-holes
+   * check - passing NULL there segfaults inside PIOc_write_darray_multi(),
+   * well before this task's own code (write_darray_multi_par()) is ever
+   * reached. This is a pre-existing bug outside this task's scope (pio_darray.cpp
+   * is untouched by Task 2); worked around here, in this test, by always
+   * supplying a (here, unused) flat fillvalue buffer. */
+  std::vector<int> fillvalue_flat(nvars, 0);
+
+  if ((ret = PIOc_write_darray_multi(ncid, varids.data(), ioid, nvars, (PIO_Offset) MAPLEN_PER_RANK,
+                                     wdata.data(), NULL, (const void **) fillvalue_flat.data(), false))){
+    LOG_RANK0(my_rank, "FAIL: PIOc_write_darray_multi() failed (%s), ret = %d\n", fname_suffix, ret);
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_closefile(ncid))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_openfile(iosysid, &ncid2, &format, filename, PIO_NOWRITE))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  int cmp_ret = PIO_NOERR;
+  for(int v = 0; v < nvars; v++){
+    int varid;
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_%s_%d", VAR_NAME, fname_suffix, v);
+    if ((ret = PIOc_inq_varid(ncid2, varname, &varid))){
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if ((ret = PIOc_read_darray(ncid2, varid, ioid, MAPLEN_PER_RANK, rdata.data()))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_read_darray() failed (%s, v=%d), ret = %d\n", fname_suffix, v, ret);
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 1000 * v + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        LOG_RANK0(my_rank, "FAIL: %s, v=%d, rdata[%d] (%d) != expected (%d)\n",
+                  fname_suffix, v, i, rdata[i], expected);
+        cmp_ret = PIO_EINTERNAL;
+      }
+    }
+  }
+
+  ret = PIOc_closefile(ncid2);
+  if(cmp_ret == PIO_NOERR) cmp_ret = ret;
+
+  int free_ret = PIOc_freedecomp(iosysid, ioid);
+  if(cmp_ret == PIO_NOERR) cmp_ret = free_ret;
+
+  return cmp_ret;
+}
+
+/* Step 1: 3 variables sharing one decomposition, written in a single
+ * PIOc_write_darray_multi() call. */
+static int test_write_multi_dataset_nvars3(int iosysid, int my_rank, int ntasks)
+{
+  const int NVARS3 = 3;
+  return test_write_multi_dataset_nvarsN(iosysid, my_rank, ntasks, NVARS3, "nvars3");
+}
+
+/* Step 3: exactly 1 variable - confirms the batched (ON) path's
+ * H5Dwrite_multi(1, ...) call works correctly with single-element arrays. */
+static int test_write_multi_dataset_nvars1(int iosysid, int my_rank, int ntasks)
+{
+  const int NVARS1 = 1;
+  return test_write_multi_dataset_nvarsN(iosysid, my_rank, ntasks, NVARS1, "nvars1");
+}
+
+#define MIXED_COMPRESSION_NVARS 2
+#define MIXED_COMPRESSION_COMPRESSED_VAR_NAME "compress_var"
+/* This name must match this test binary's configured
+ * SPIO_OVERRIDE_HDF5_COMPRESSION_VNAME_REGEX (a CMake-configure-time regex -
+ * see spio_hdf5_utils.cpp's spio_create_hdf5_dataset_pid()) so that this
+ * variable's HDF5 compression filter is disabled even though the file
+ * format below is PIO_IOTYPE_HDF5C. If this test build was not configured
+ * with a regex matching this name, this variable will end up compressed
+ * too, and the "mixed" scenario this test is meant to exercise will not
+ * actually be mixed - see the task report for how this build was
+ * configured. */
+#define MIXED_COMPRESSION_UNCOMPRESSED_VAR_NAME "nocompress_var"
+
+/* Step 4: 2 variables sharing one decomposition, one compressed (filtered)
+ * and one not, written together in a single PIOc_write_darray_multi() call -
+ * so a single batched H5Dwrite_multi() call (when PIO_USE_HDF5_MULTI_DATASET_IO
+ * is ON) spans a compressed and an uncompressed dataset at once. Requires the
+ * PIO_IOTYPE_HDF5C format (compression is only ever considered for HDF5C,
+ * never plain PIO_IOTYPE_HDF5 - see spio_hdf5_def_var()/spio_create_hdf5_dataset_pid()
+ * in spio_hdf5_utils.cpp) and this build's HDF5_USE_COMPRESSION CMake option
+ * ON, with SPIO_OVERRIDE_HDF5_COMPRESSION_VNAME_REGEX set to exclude
+ * MIXED_COMPRESSION_UNCOMPRESSED_VAR_NAME specifically - see the task report
+ * for the exact configuration used and what was actually observed for the
+ * post-write collective I/O mode. */
+static int test_write_multi_dataset_mixed_compression(int iosysid, int my_rank, int ntasks)
+{
+  int ret;
+  int ioid;
+  int ncid, ncid2;
+  int dimid;
+  int varids[MIXED_COMPRESSION_NVARS];
+  int format = PIO_IOTYPE_HDF5C;
+  char filename[PIO_MAX_NAME + 1];
+  int rearranger = PIO_REARR_CONTIG;
+  const char *varnames[MIXED_COMPRESSION_NVARS] = {
+    MIXED_COMPRESSION_COMPRESSED_VAR_NAME, MIXED_COMPRESSION_UNCOMPRESSED_VAR_NAME
+  };
+
+  const int gdimlen[NDIM1] = { MAPLEN_PER_RANK * ntasks };
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+
+  if ((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, gdimlen, MAPLEN_PER_RANK,
+                              compmap.data(), &ioid, rearranger, NULL, NULL)))
+    return ret;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_multi_mixed_compression.nc", TEST_NAME);
+
+  if ((ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "x", (PIO_Offset)gdimlen[0], &dimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  for(int v = 0; v < MIXED_COMPRESSION_NVARS; v++){
+    if ((ret = PIOc_def_var(ncid, varnames[v], PIO_INT, NDIM1, &dimid, &varids[v]))){
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  if ((ret = PIOc_enddef(ncid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  std::vector<int> wdata(MIXED_COMPRESSION_NVARS * MAPLEN_PER_RANK);
+  for(int v = 0; v < MIXED_COMPRESSION_NVARS; v++){
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[v * MAPLEN_PER_RANK + i] = 1000 * v + 100 * my_rank + i;
+    }
+  }
+
+  /* fillvalue must NOT be NULL for a CONTIG decomposition - see the
+   * (pre-existing, out of this task's scope) note in
+   * test_write_multi_dataset_nvarsN() above. */
+  std::vector<int> fillvalue_flat(MIXED_COMPRESSION_NVARS, 0);
+
+  if ((ret = PIOc_write_darray_multi(ncid, varids, ioid, MIXED_COMPRESSION_NVARS,
+                                     (PIO_Offset) MAPLEN_PER_RANK, wdata.data(),
+                                     NULL, (const void **) fillvalue_flat.data(), false))){
+    LOG_RANK0(my_rank, "FAIL: PIOc_write_darray_multi() failed (mixed_compression), ret = %d\n", ret);
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  /* Informational, not pass/fail (Step 4): report what I/O mode HDF5 actually
+   * used for this mixed (compressed + uncompressed) batch's write.
+   * file->dxplid_coll is the one collective transfer property list shared by
+   * every H5Dwrite()/H5Dwrite_multi() call on this file, so right after the
+   * write above it reflects whichever dataset's write - within the batch -
+   * happened last internally. MIXED_COMPRESSION_UNCOMPRESSED_VAR_NAME is
+   * listed last in varnames[]/varids[] above, so this most plausibly (though
+   * H5Dwrite_multi()'s internal per-dataset ordering is not itself a
+   * documented guarantee) reports the uncompressed variable's actual I/O
+   * mode. See the task report for what was actually observed, in both the
+   * OFF (per-variable H5Dwrite()) and ON (batched H5Dwrite_multi()) builds.
+   */
+  {
+    file_desc_t *file = NULL;
+    if ((pio_get_file(ncid, &file) == PIO_NOERR) && file && file->iosystem &&
+        file->iosystem->io_comm_info->is_sync_io_proc()){
+      H5D_mpio_actual_io_mode_t io_mode = H5D_MPIO_NO_COLLECTIVE;
+      uint32_t local_cause = 0, global_cause = 0;
+      herr_t io_mode_ret = H5Pget_mpio_actual_io_mode(file->dxplid_coll, &io_mode);
+      herr_t cause_ret = H5Pget_mpio_no_collective_cause(file->dxplid_coll, &local_cause, &global_cause);
+      fprintf(stderr, "%s: test_write_multi_dataset_mixed_compression: rank %d: "
+              "H5Pget_mpio_actual_io_mode() ret=%d io_mode=%d "
+              "(0=NO_COLLECTIVE, 1=CHUNK_INDEPENDENT, 2=CHUNK_COLLECTIVE, 3=CHUNK_MIXED, 4=CONTIGUOUS_COLLECTIVE); "
+              "H5Pget_mpio_no_collective_cause() ret=%d local_cause=0x%x global_cause=0x%x "
+              "(0x40 = H5D_MPIO_PARALLEL_FILTERED_WRITES_DISABLED)\n",
+              TEST_NAME, my_rank, (int) io_mode_ret, (int) io_mode,
+              (int) cause_ret, (unsigned) local_cause, (unsigned) global_cause);
+    }
+  }
+
+  if ((ret = PIOc_closefile(ncid))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_openfile(iosysid, &ncid2, &format, filename, PIO_NOWRITE))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  int cmp_ret = PIO_NOERR;
+  for(int v = 0; v < MIXED_COMPRESSION_NVARS; v++){
+    int varid;
+    if ((ret = PIOc_inq_varid(ncid2, varnames[v], &varid))){
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if ((ret = PIOc_read_darray(ncid2, varid, ioid, MAPLEN_PER_RANK, rdata.data()))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_read_darray() failed (mixed_compression, v=%d), ret = %d\n", v, ret);
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 1000 * v + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        LOG_RANK0(my_rank, "FAIL: mixed_compression, v=%d (%s), rdata[%d] (%d) != expected (%d)\n",
+                  v, varnames[v], i, rdata[i], expected);
+        cmp_ret = PIO_EINTERNAL;
+      }
+    }
+  }
+
+  ret = PIOc_closefile(ncid2);
+  if(cmp_ret == PIO_NOERR) cmp_ret = ret;
+
+  int free_ret = PIOc_freedecomp(iosysid, ioid);
+  if(cmp_ret == PIO_NOERR) cmp_ret = free_ret;
+
+  return cmp_ret;
+}
+
+#define RECORD_FRAME_NVARS 2
+#define RECORD_FRAME_NUM_FRAMES 2
+
+/* Step 5: 2 variables on a record (unlimited) dimension, written at 2
+ * different frame (record) indices via 2 separate PIOc_write_darray_multi()
+ * calls. Confirms each variable's data at each frame is correct and not
+ * cross-contaminated with the other variable's frame.
+ *
+ * Note (documented, not fixed, per the task brief): PIOc_setframe() is
+ * called for EVERY variable before each write below (not just varids[0]) -
+ * necessary because write_darray_multi_par() re-reads vdesc->record
+ * per-variable (vdesc = file->varlist + varids[nv], reassigned each loop
+ * iteration) when deciding whether to override the record-dimension start
+ * with frame[nv]; a variable whose own vdesc->record was never set (still
+ * its PIOc_def_var()-time default of -1) would silently use whatever
+ * default start spio_find_start_count() computes, which only happens to be
+ * right for frame 0. This matters here only because this test deliberately
+ * writes a non-zero frame.
+ *
+ * Separately, pio_darray_int.cpp:write_darray_multi_par()'s HDF5 case
+ * (this task's own code, line ~515 in the current file) uses the predicate
+ * "vdesc->record >= 0 && fndims > 1" to decide whether to apply the
+ * frame[nv] override - i.e. treats any already-setframe'd variable (record
+ * == 0 included) as a record var needing the override. The async write
+ * thread's equivalent HDF5 write path, pio_iosys_async_op_hdf5_write_impl()
+ * in spio_async_hdf5_utils.cpp (Task 3's target function), instead uses
+ * "fndims > 1 && vdesc->record > 0" (spio_async_hdf5_utils.cpp:734) - which
+ * skips the override specifically when the variable's current frame is 0.
+ * Since the default start computed by spio_find_start_count() before any
+ * override is already 0, this discrepancy is benign ONLY at frame 0 (the
+ * two predicates produce the same observable start) and has not been
+ * exercised at frame > 0 on the async path by this task. This is a
+ * pre-existing discrepancy between the two paths, not introduced by this
+ * task; it is documented here (and in this task's commit message) but
+ * deliberately not changed on either path.
+ */
+static int test_write_multi_dataset_record_frame(int iosysid, int my_rank, int ntasks)
+{
+  int ret;
+  int ioid;
+  int ncid, ncid2;
+  int recdimid, xdimid;
+  int dimids[2];
+  int varids[RECORD_FRAME_NVARS];
+  int format = PIO_IOTYPE_HDF5;
+  char filename[PIO_MAX_NAME + 1];
+  char varname[PIO_MAX_NAME + 1];
+  int rearranger = PIO_REARR_CONTIG;
+  const int frame_vals[RECORD_FRAME_NUM_FRAMES] = {0, 1};
+
+  const int gdimlen[NDIM1] = { MAPLEN_PER_RANK * ntasks };
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+
+  if ((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, gdimlen, MAPLEN_PER_RANK,
+                              compmap.data(), &ioid, rearranger, NULL, NULL)))
+    return ret;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_multi_record_frame.nc", TEST_NAME);
+
+  if ((ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "time", PIO_UNLIMITED, &recdimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "x", (PIO_Offset)gdimlen[0], &xdimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  /* The record (unlimited) dimension must be dimids[0]. */
+  dimids[0] = recdimid;
+  dimids[1] = xdimid;
+
+  for(int v = 0; v < RECORD_FRAME_NVARS; v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_rf_%d", VAR_NAME, v);
+    if ((ret = PIOc_def_var(ncid, varname, PIO_INT, 2, dimids, &varids[v]))){
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  if ((ret = PIOc_enddef(ncid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  /* fillvalue must NOT be NULL for a CONTIG decomposition - see the
+   * (pre-existing, out of this task's scope) note in
+   * test_write_multi_dataset_nvarsN() above. */
+  std::vector<int> fillvalue_flat(RECORD_FRAME_NVARS, 0);
+
+  for(int fidx = 0; fidx < RECORD_FRAME_NUM_FRAMES; fidx++){
+    int frame_arr[RECORD_FRAME_NVARS];
+    std::vector<int> wdata(RECORD_FRAME_NVARS * MAPLEN_PER_RANK);
+
+    for(int v = 0; v < RECORD_FRAME_NVARS; v++){
+      if ((ret = PIOc_setframe(ncid, varids[v], frame_vals[fidx]))){
+        PIOc_closefile(ncid);
+        PIOc_freedecomp(iosysid, ioid);
+        return ret;
+      }
+      frame_arr[v] = frame_vals[fidx];
+      for(int i = 0; i < MAPLEN_PER_RANK; i++){
+        wdata[v * MAPLEN_PER_RANK + i] = 10000 * frame_vals[fidx] + 1000 * v + 100 * my_rank + i;
+      }
+    }
+
+    if ((ret = PIOc_write_darray_multi(ncid, varids, ioid, RECORD_FRAME_NVARS,
+                                       (PIO_Offset) MAPLEN_PER_RANK, wdata.data(),
+                                       frame_arr, (const void **) fillvalue_flat.data(), false))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_write_darray_multi() failed (record_frame, frame=%d), ret = %d\n",
+                frame_vals[fidx], ret);
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  if ((ret = PIOc_closefile(ncid))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_openfile(iosysid, &ncid2, &format, filename, PIO_NOWRITE))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  int cmp_ret = PIO_NOERR;
+  for(int fidx = 0; fidx < RECORD_FRAME_NUM_FRAMES; fidx++){
+    for(int v = 0; v < RECORD_FRAME_NVARS; v++){
+      int varid;
+      snprintf(varname, PIO_MAX_NAME + 1, "%s_rf_%d", VAR_NAME, v);
+      if ((ret = PIOc_inq_varid(ncid2, varname, &varid))){
+        PIOc_closefile(ncid2);
+        PIOc_freedecomp(iosysid, ioid);
+        return ret;
+      }
+
+      if ((ret = PIOc_setframe(ncid2, varid, frame_vals[fidx]))){
+        PIOc_closefile(ncid2);
+        PIOc_freedecomp(iosysid, ioid);
+        return ret;
+      }
+
+      std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+      if ((ret = PIOc_read_darray(ncid2, varid, ioid, MAPLEN_PER_RANK, rdata.data()))){
+        LOG_RANK0(my_rank, "FAIL: PIOc_read_darray() failed (record_frame, frame=%d, v=%d), ret = %d\n",
+                  frame_vals[fidx], v, ret);
+        PIOc_closefile(ncid2);
+        PIOc_freedecomp(iosysid, ioid);
+        return ret;
+      }
+
+      for(int i = 0; i < MAPLEN_PER_RANK; i++){
+        int expected = 10000 * frame_vals[fidx] + 1000 * v + 100 * my_rank + i;
+        if(rdata[i] != expected){
+          LOG_RANK0(my_rank, "FAIL: record_frame, frame=%d, v=%d, rdata[%d] (%d) != expected (%d) - "
+                    "cross-contamination between frames/variables?\n",
+                    frame_vals[fidx], v, i, rdata[i], expected);
+          cmp_ret = PIO_EINTERNAL;
+        }
+      }
+    }
+  }
+
+  ret = PIOc_closefile(ncid2);
+  if(cmp_ret == PIO_NOERR) cmp_ret = ret;
+
+  int free_ret = PIOc_freedecomp(iosysid, ioid);
+  if(cmp_ret == PIO_NOERR) cmp_ret = free_ret;
+
+  return cmp_ret;
+}
+
+#define HOLES_NVARS 2
+#define HOLES_MAPLEN_PER_RANK 6
+#define HOLES_MASK_OFFSET 3
+
+/* Step 6: a SUBSET-rearranger decomposition with needsfill == true (holes:
+ * every HOLES_MASK_OFFSET-th global index is omitted from every rank's
+ * compmap - same "skip every Nth global index" technique
+ * test_spio_rearr_contig_fillval.cpp's test_c2i_block_data_imp_fillval()
+ * uses), 2 variables, confirming fill values land correctly in the holes
+ * after a multi-dataset write. SUBSET (not CONTIG) because the PIO_IOTYPE_HDF5
+ * fill dispatch in PIOc_write_darray_multi_impl() (a separate
+ * write_darray_multi_par(..., DARRAY_FILL, ...) call) is only reached when
+ * write_desc_info.rearranger == PIO_REARR_SUBSET.
+ *
+ * The fillvalue argument to PIOc_write_darray_multi() is a FLAT buffer of
+ * nvars piotype-sized values (one per variable), despite the public API's
+ * "const void **fillvalue" declaration - see
+ * test_hdf5_async_full_lifecycle.cpp's test_async_rearr_contig_multivar_fillvalue()
+ * for the same documented convention; PIOc_write_darray_multi_impl()'s own
+ * needsfill handling (pio_darray.cpp) always treats it as such, never as an
+ * array of per-variable pointers.
+ */
+static int test_write_multi_dataset_with_holes(int iosysid, int my_rank, int ntasks)
+{
+  int ret;
+  int ioid, full_ioid;
+  int ncid, ncid2;
+  int dimid;
+  int varids[HOLES_NVARS];
+  int format = PIO_IOTYPE_HDF5;
+  char filename[PIO_MAX_NAME + 1];
+  char varname[PIO_MAX_NAME + 1];
+  int rearranger = PIO_REARR_SUBSET;
+
+  const int gdimlen[NDIM1] = { HOLES_MAPLEN_PER_RANK * ntasks };
+
+  /* Holed compmap: global index g (0-based) is included (as the 1-based
+   * value g+1) unless it is a multiple of HOLES_MASK_OFFSET. Omitting it
+   * from every rank's compmap (rather than marking it with a sentinel fill
+   * value) makes totalllen < totalgriddsize, which is exactly how
+   * pio_rearrange.cpp computes desc_info.needsfill for BOX/SUBSET. */
+  std::vector<PIO_Offset> compmap;
+  for(int g = my_rank * HOLES_MAPLEN_PER_RANK; g < (my_rank + 1) * HOLES_MAPLEN_PER_RANK; g++){
+    if((g % HOLES_MASK_OFFSET) != 0){
+      compmap.push_back(static_cast<PIO_Offset>(g + 1));
+    }
+  }
+
+  if ((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, gdimlen, (int) compmap.size(),
+                              compmap.data(), &ioid, rearranger, NULL, NULL)))
+    return ret;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_multi_with_holes.nc", TEST_NAME);
+
+  if ((ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "x", (PIO_Offset)gdimlen[0], &dimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  for(int v = 0; v < HOLES_NVARS; v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_holes_%d", VAR_NAME, v);
+    if ((ret = PIOc_def_var(ncid, varname, PIO_INT, NDIM1, &dimid, &varids[v]))){
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  if ((ret = PIOc_enddef(ncid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  const int FILLVAL_BASE = -777;
+  std::vector<int> fillvalue_flat(HOLES_NVARS);
+  for(int v = 0; v < HOLES_NVARS; v++){
+    fillvalue_flat[v] = FILLVAL_BASE - v;
+  }
+
+  std::vector<int> wdata(HOLES_NVARS * compmap.size());
+  for(int v = 0; v < HOLES_NVARS; v++){
+    for(std::size_t i = 0; i < compmap.size(); i++){
+      int g = (int) compmap[i] - 1;
+      wdata[v * compmap.size() + i] = 1000 * v + g;
+    }
+  }
+
+  if (!compmap.empty()){
+    if ((ret = PIOc_write_darray_multi(ncid, varids, ioid, HOLES_NVARS, (PIO_Offset) compmap.size(),
+                                       wdata.data(), NULL,
+                                       (const void **) fillvalue_flat.data(), false))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_write_darray_multi() failed (with_holes), ret = %d\n", ret);
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  if ((ret = PIOc_closefile(ncid))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_openfile(iosysid, &ncid2, &format, filename, PIO_NOWRITE))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  /* Read back the FULL (hole-free) global array via a separate, complete
+   * decomposition, so every global index - written or fill - gets checked
+   * on every rank. */
+  std::vector<PIO_Offset> full_compmap(HOLES_MAPLEN_PER_RANK);
+  std::iota(full_compmap.begin(), full_compmap.end(),
+            static_cast<PIO_Offset>(my_rank * HOLES_MAPLEN_PER_RANK + 1));
+  if ((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, gdimlen, HOLES_MAPLEN_PER_RANK,
+                              full_compmap.data(), &full_ioid, PIO_REARR_SUBSET, NULL, NULL))){
+    PIOc_closefile(ncid2);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  int cmp_ret = PIO_NOERR;
+  for(int v = 0; v < HOLES_NVARS; v++){
+    int varid;
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_holes_%d", VAR_NAME, v);
+    if ((ret = PIOc_inq_varid(ncid2, varname, &varid))){
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      PIOc_freedecomp(iosysid, full_ioid);
+      return ret;
+    }
+
+    std::vector<int> rdata(HOLES_MAPLEN_PER_RANK, -999999);
+    if ((ret = PIOc_read_darray(ncid2, varid, full_ioid, HOLES_MAPLEN_PER_RANK, rdata.data()))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_read_darray() failed (with_holes full readback, v=%d), ret = %d\n", v, ret);
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      PIOc_freedecomp(iosysid, full_ioid);
+      return ret;
+    }
+
+    for(int i = 0; i < HOLES_MAPLEN_PER_RANK; i++){
+      int g = my_rank * HOLES_MAPLEN_PER_RANK + i;
+      bool is_hole = ((g % HOLES_MASK_OFFSET) == 0);
+      int expected = is_hole ? fillvalue_flat[v] : (1000 * v + g);
+      if(rdata[i] != expected){
+        LOG_RANK0(my_rank, "FAIL: with_holes, v=%d, g=%d (%s), rdata[%d] (%d) != expected (%d)\n",
+                  v, g, is_hole ? "hole" : "data", i, rdata[i], expected);
+        cmp_ret = PIO_EINTERNAL;
+      }
+    }
+  }
+
+  ret = PIOc_closefile(ncid2);
+  if(cmp_ret == PIO_NOERR) cmp_ret = ret;
+
+  int free_ret1 = PIOc_freedecomp(iosysid, ioid);
+  int free_ret2 = PIOc_freedecomp(iosysid, full_ioid);
+  if(cmp_ret == PIO_NOERR) cmp_ret = free_ret1;
+  if(cmp_ret == PIO_NOERR) cmp_ret = free_ret2;
+
+  return cmp_ret;
+}
+
 /* Larger per-rank workload used only by the close-time async-write drain
  * test below (test_write_close_drain_hdf5()): with the small MAPLEN_PER_RANK
  * payload the other tests in this file use, the async write thread pool's
@@ -716,6 +1417,77 @@ int main(int argc, char **argv)
     if ((ret = test_write_read_hdf5(iosysid, my_rank, ntasks, PIO_REARR_CONTIG)))
     {
       LOG_RANK0(my_rank, "test_write_read_hdf5(PIO_REARR_CONTIG) FAILED, ret = %d\n", ret);
+      num_errors++;
+    }
+
+    if ((ret = finalize_iosys(iosysid)))
+      return ret;
+
+    /* Task 2: HDF5 multi-dataset I/O write support (write_darray_multi_par()) */
+    if ((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                   PIO_REARR_CONTIG, &iosysid)))
+      return ret;
+
+    printf("%d running test_write_multi_dataset_nvars3()\n", my_rank);
+    if ((ret = test_write_multi_dataset_nvars3(iosysid, my_rank, ntasks)))
+    {
+      LOG_RANK0(my_rank, "test_write_multi_dataset_nvars3() FAILED, ret = %d\n", ret);
+      num_errors++;
+    }
+
+    if ((ret = finalize_iosys(iosysid)))
+      return ret;
+
+    if ((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                   PIO_REARR_CONTIG, &iosysid)))
+      return ret;
+
+    printf("%d running test_write_multi_dataset_nvars1()\n", my_rank);
+    if ((ret = test_write_multi_dataset_nvars1(iosysid, my_rank, ntasks)))
+    {
+      LOG_RANK0(my_rank, "test_write_multi_dataset_nvars1() FAILED, ret = %d\n", ret);
+      num_errors++;
+    }
+
+    if ((ret = finalize_iosys(iosysid)))
+      return ret;
+
+    if ((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                   PIO_REARR_CONTIG, &iosysid)))
+      return ret;
+
+    printf("%d running test_write_multi_dataset_mixed_compression()\n", my_rank);
+    if ((ret = test_write_multi_dataset_mixed_compression(iosysid, my_rank, ntasks)))
+    {
+      LOG_RANK0(my_rank, "test_write_multi_dataset_mixed_compression() FAILED, ret = %d\n", ret);
+      num_errors++;
+    }
+
+    if ((ret = finalize_iosys(iosysid)))
+      return ret;
+
+    if ((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                   PIO_REARR_CONTIG, &iosysid)))
+      return ret;
+
+    printf("%d running test_write_multi_dataset_record_frame()\n", my_rank);
+    if ((ret = test_write_multi_dataset_record_frame(iosysid, my_rank, ntasks)))
+    {
+      LOG_RANK0(my_rank, "test_write_multi_dataset_record_frame() FAILED, ret = %d\n", ret);
+      num_errors++;
+    }
+
+    if ((ret = finalize_iosys(iosysid)))
+      return ret;
+
+    if ((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                   PIO_REARR_SUBSET, &iosysid)))
+      return ret;
+
+    printf("%d running test_write_multi_dataset_with_holes()\n", my_rank);
+    if ((ret = test_write_multi_dataset_with_holes(iosysid, my_rank, ntasks)))
+    {
+      LOG_RANK0(my_rank, "test_write_multi_dataset_with_holes() FAILED, ret = %d\n", ret);
       num_errors++;
     }
 

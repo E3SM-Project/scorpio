@@ -76,6 +76,18 @@ int spio_hdf5_get_cur_dim_len(iosystem_desc_t *ios, file_desc_t *file,
 int spio_hdf5_get_unlimited_dimlen(iosystem_desc_t *ios, file_desc_t *file,
                                    int dimid, PIO_Offset *lenp);
 
+/* Build a comma-separated "name(varid)" list for varids[0..nvars-1] (e.g.
+ * "temp(3), pressure(4), humidity(5)"), for use in error messages reported
+ * by a multi-dataset HDF5 I/O call (H5Dwrite_multi()/H5Dread_multi(), or
+ * their enclosing flush) that spans more than one variable, so the error
+ * identifies every variable in the batch rather than just one. Shared (not
+ * static) because both the synchronous write path
+ * (write_darray_multi_par(), pio_darray_int.cpp) and the asynchronous write
+ * thread's HDF5 write path (pio_iosys_async_op_hdf5_write_impl(),
+ * spio_async_hdf5_utils.cpp) use it.
+ */
+std::string spio_hdf5_md_write_err_varlist(file_desc_t *file, const int *varids, int nvars);
+
 /* Inline functions */
 inline hid_t spio_nc_type_to_hdf5_type(nc_type xtype)
 {
