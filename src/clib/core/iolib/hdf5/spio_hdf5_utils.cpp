@@ -29,6 +29,7 @@
 #include <string>
 #include <algorithm>
 #include <mutex>
+#include <unordered_set>
 
 #include "spio_hdf5_utils.hpp"
 #include "pio_sdecomps_regex.hpp"
@@ -2111,6 +2112,27 @@ std::string spio_hdf5_md_write_err_varlist(file_desc_t *file, const int *varids,
   }
 
   return oss.str();
+}
+
+/* Returns true iff any value appears more than once among varids[0..nvars-1]
+ * - see the declaration in spio_hdf5_utils.hpp for why this check is needed
+ * and why it is shared (not static). nvars is typically small (a handful),
+ * so a simple, obviously-correct std::unordered_set-based check is preferred
+ * over a cleverer one - correctness matters far more than micro-performance
+ * here.
+ */
+bool spio_hdf5_md_write_has_duplicate_varids(const int *varids, int nvars)
+{
+  assert(varids && (nvars > 0));
+
+  std::unordered_set<int> seen_varids;
+  for(int i = 0; i < nvars; i++){
+    if(!seen_varids.insert(varids[i]).second){
+      return true;
+    }
+  }
+
+  return false;
 }
 #endif /* PIO_USE_HDF5_MULTI_DATASET_IO */
 #endif

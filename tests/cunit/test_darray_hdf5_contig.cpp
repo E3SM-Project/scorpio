@@ -1330,6 +1330,339 @@ static int test_write_multi_dataset_with_holes(int iosysid, int my_rank, int nta
   return cmp_ret;
 }
 
+#define DUP_VARID_NUM_FRAMES 3
+
+/* Task 1 (2026-12-03-hdf5-mdio-duplicate-varid-fix-plan) regression test for
+ * the confirmed SIGABRT crash (an internal HDF5 assertion,
+ * H5S__hyper_adjust_s, H5Shyper.c) in write_darray_multi_par()'s HDF5 case
+ * when a single flushed wmulti_buffer batch contains the SAME variable more
+ * than once: PIOc_write_darray()'s wmulti_buffer legitimately accumulates
+ * several pending writes to one variable (e.g. several record/frame writes
+ * with no intervening sync) and flushes them together as one nvars-sized
+ * call to write_darray_multi_par() whose varids[] contains a repeated entry
+ * - exactly what tests/general/pio_decomp_frame_tests's nc_wr_rd_2d_unlim_dim
+ * scenario (ctest target pio_decomp_frame_tests_np1_nio1_st1) already
+ * reproduces (there with nvars=6, varids all identical, frame = {0..5}).
+ *
+ * This writes ONE record variable at DUP_VARID_NUM_FRAMES (>= 3) different
+ * frames via the single-variable PIOc_write_darray() convenience API - NOT
+ * PIOc_write_darray_multi() - with NO PIOc_sync() between calls, so all the
+ * writes accumulate in the same wmb entry and are flushed together (forced
+ * here by PIOc_closefile()) as one call whose varids[] is
+ * {varid, varid, varid}.
+ *
+ * Registered unconditionally in main() (not gated on
+ * PIO_USE_HDF5_MULTI_DATASET_IO): with the macro ON this exercises the new
+ * duplicate-varid detection + runtime fallback (use_md_write == false in
+ * write_darray_multi_par()); with the macro OFF every variable in a
+ * write_darray_multi_par() call is already always written immediately
+ * (the pre-existing, unchanged #else path), so this is still a correctness
+ * check of that unchanged wmulti_buffer/HDF5-write interaction. Confirms via
+ * read-back - not just that the process does not crash - that every frame's
+ * data landed correctly: a broken fallback could easily write the right
+ * data to the wrong frame.
+ */
+static int test_write_multi_dataset_duplicate_varid_fallback(int iosysid, int my_rank, int ntasks)
+{
+  int ret;
+  int ioid;
+  int ncid, ncid2;
+  int recdimid, xdimid;
+  int dimids[2];
+  int varid, varid2;
+  int format = PIO_IOTYPE_HDF5;
+  char filename[PIO_MAX_NAME + 1];
+  int rearranger = PIO_REARR_CONTIG;
+
+  const int gdimlen[NDIM1] = { MAPLEN_PER_RANK * ntasks };
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+
+  if ((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, gdimlen, MAPLEN_PER_RANK,
+                              compmap.data(), &ioid, rearranger, NULL, NULL)))
+    return ret;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_dup_varid_fallback.nc", TEST_NAME);
+
+  if ((ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "time", PIO_UNLIMITED, &recdimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "x", (PIO_Offset)gdimlen[0], &xdimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  /* The record (unlimited) dimension must be dimids[0]. */
+  dimids[0] = recdimid;
+  dimids[1] = xdimid;
+
+  if ((ret = PIOc_def_var(ncid, VAR_NAME, PIO_INT, 2, dimids, &varid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_enddef(ncid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  for(int fidx = 0; fidx < DUP_VARID_NUM_FRAMES; fidx++){
+    if ((ret = PIOc_setframe(ncid, varid, fidx))){
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    std::vector<int> wdata(MAPLEN_PER_RANK);
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[i] = 10000 * fidx + 100 * my_rank + i;
+    }
+
+    /* Deliberately no PIOc_sync() between frames - the writes must
+     * accumulate in wmulti_buffer and be flushed together below, as one
+     * nvars=DUP_VARID_NUM_FRAMES call with varids[] all equal to varid. */
+    if ((ret = PIOc_write_darray(ncid, varid, ioid, (PIO_Offset) MAPLEN_PER_RANK, wdata.data(), NULL))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_write_darray() failed (dup_varid_fallback, frame=%d), ret = %d\n",
+                fidx, ret);
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  /* Force the flush: this is exactly the call chain
+   * (PIOc_closefile -> sync_file -> flush_buffer -> PIOc_write_darray_multi_impl
+   * -> write_darray_multi_par) that crashed before this task's fix, with
+   * varids = {varid, varid, varid} and frame = {0, 1, 2}. */
+  if ((ret = PIOc_closefile(ncid))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_openfile(iosysid, &ncid2, &format, filename, PIO_NOWRITE))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_inq_varid(ncid2, VAR_NAME, &varid2))){
+    PIOc_closefile(ncid2);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  int cmp_ret = PIO_NOERR;
+  for(int fidx = 0; fidx < DUP_VARID_NUM_FRAMES; fidx++){
+    if ((ret = PIOc_setframe(ncid2, varid2, fidx))){
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if ((ret = PIOc_read_darray(ncid2, varid2, ioid, MAPLEN_PER_RANK, rdata.data()))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_read_darray() failed (dup_varid_fallback, frame=%d), ret = %d\n",
+                fidx, ret);
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 10000 * fidx + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        LOG_RANK0(my_rank, "FAIL: dup_varid_fallback, frame=%d, rdata[%d] (%d) != expected (%d) - "
+                  "duplicate-varid fallback wrote the wrong data (or to the wrong frame)?\n",
+                  fidx, i, rdata[i], expected);
+        cmp_ret = PIO_EINTERNAL;
+      }
+    }
+  }
+
+  ret = PIOc_closefile(ncid2);
+  if(cmp_ret == PIO_NOERR) cmp_ret = ret;
+
+  int free_ret = PIOc_freedecomp(iosysid, ioid);
+  if(cmp_ret == PIO_NOERR) cmp_ret = free_ret;
+
+  return cmp_ret;
+}
+
+#define MIXED_DUP_VARID_NVARS 2
+#define MIXED_DUP_VARID_NUM_WRITES 3
+
+/* Task 1's second scenario, covering the plan's Review Focus mixed case: 2
+ * DISTINCT variables sharing a decomposition, where one of them
+ * (varids[0]) is additionally written at a second frame before the flush -
+ * so the flushed batch's varids[] is {varids[0], varids[1], varids[0]}: two
+ * distinct variables, one of them written twice. Confirms the duplicate
+ * check + fallback correctly handles a batch that is a MIX of distinct and
+ * duplicate varids (falling back for the *whole* call), not just the
+ * "every entry is the same variable" case test_write_multi_dataset_duplicate_varid_fallback()
+ * (and the original bug report) happen to cover.
+ */
+static int test_write_multi_dataset_mixed_dup_varid_fallback(int iosysid, int my_rank, int ntasks)
+{
+  int ret;
+  int ioid;
+  int ncid, ncid2;
+  int recdimid, xdimid;
+  int dimids[2];
+  int varids[MIXED_DUP_VARID_NVARS];
+  int format = PIO_IOTYPE_HDF5;
+  char filename[PIO_MAX_NAME + 1];
+  char varname[PIO_MAX_NAME + 1];
+  int rearranger = PIO_REARR_CONTIG;
+
+  const int gdimlen[NDIM1] = { MAPLEN_PER_RANK * ntasks };
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+
+  if ((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, gdimlen, MAPLEN_PER_RANK,
+                              compmap.data(), &ioid, rearranger, NULL, NULL)))
+    return ret;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_mixed_dup_varid_fallback.nc", TEST_NAME);
+
+  if ((ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "time", PIO_UNLIMITED, &recdimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_def_dim(ncid, "x", (PIO_Offset)gdimlen[0], &xdimid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  /* The record (unlimited) dimension must be dimids[0]. */
+  dimids[0] = recdimid;
+  dimids[1] = xdimid;
+
+  for(int v = 0; v < MIXED_DUP_VARID_NVARS; v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_mixdup_%d", VAR_NAME, v);
+    if ((ret = PIOc_def_var(ncid, varname, PIO_INT, 2, dimids, &varids[v]))){
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  if ((ret = PIOc_enddef(ncid))){
+    PIOc_closefile(ncid);
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  /* Three writes, no sync between them: varids[0]@frame0, varids[1]@frame0,
+   * varids[0]@frame1 - so the batch flushed below has
+   * varids = {varids[0], varids[1], varids[0]}. */
+  const int write_var[MIXED_DUP_VARID_NUM_WRITES]   = { 0, 1, 0 };
+  const int write_frame[MIXED_DUP_VARID_NUM_WRITES] = { 0, 0, 1 };
+
+  for(int w = 0; w < MIXED_DUP_VARID_NUM_WRITES; w++){
+    int v = write_var[w];
+    int frame = write_frame[w];
+
+    if ((ret = PIOc_setframe(ncid, varids[v], frame))){
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    std::vector<int> wdata(MAPLEN_PER_RANK);
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[i] = 10000 * frame + 1000 * v + 100 * my_rank + i;
+    }
+
+    /* Deliberately no PIOc_sync() between writes. */
+    if ((ret = PIOc_write_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, wdata.data(), NULL))){
+      LOG_RANK0(my_rank, "FAIL: PIOc_write_darray() failed (mixed_dup_varid_fallback, v=%d, frame=%d), ret = %d\n",
+                v, frame, ret);
+      PIOc_closefile(ncid);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+  }
+
+  /* Force the flush: one call with varids = {varids[0], varids[1], varids[0]}. */
+  if ((ret = PIOc_closefile(ncid))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  if ((ret = PIOc_openfile(iosysid, &ncid2, &format, filename, PIO_NOWRITE))){
+    PIOc_freedecomp(iosysid, ioid);
+    return ret;
+  }
+
+  int cmp_ret = PIO_NOERR;
+  /* varids[0] was written at frames {0, 1}; varids[1] only at frame {0}. */
+  const int frames_per_var[MIXED_DUP_VARID_NVARS] = { 2, 1 };
+  for(int v = 0; v < MIXED_DUP_VARID_NVARS; v++){
+    int varid2;
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_mixdup_%d", VAR_NAME, v);
+    if ((ret = PIOc_inq_varid(ncid2, varname, &varid2))){
+      PIOc_closefile(ncid2);
+      PIOc_freedecomp(iosysid, ioid);
+      return ret;
+    }
+
+    for(int frame = 0; frame < frames_per_var[v]; frame++){
+      if ((ret = PIOc_setframe(ncid2, varid2, frame))){
+        PIOc_closefile(ncid2);
+        PIOc_freedecomp(iosysid, ioid);
+        return ret;
+      }
+
+      std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+      if ((ret = PIOc_read_darray(ncid2, varid2, ioid, MAPLEN_PER_RANK, rdata.data()))){
+        LOG_RANK0(my_rank, "FAIL: PIOc_read_darray() failed (mixed_dup_varid_fallback, v=%d, frame=%d), ret = %d\n",
+                  v, frame, ret);
+        PIOc_closefile(ncid2);
+        PIOc_freedecomp(iosysid, ioid);
+        return ret;
+      }
+
+      for(int i = 0; i < MAPLEN_PER_RANK; i++){
+        int expected = 10000 * frame + 1000 * v + 100 * my_rank + i;
+        if(rdata[i] != expected){
+          LOG_RANK0(my_rank, "FAIL: mixed_dup_varid_fallback, v=%d, frame=%d, rdata[%d] (%d) != expected (%d) - "
+                    "cross-contamination between the distinct variable and the twice-written variable?\n",
+                    v, frame, i, rdata[i], expected);
+          cmp_ret = PIO_EINTERNAL;
+        }
+      }
+    }
+  }
+
+  ret = PIOc_closefile(ncid2);
+  if(cmp_ret == PIO_NOERR) cmp_ret = ret;
+
+  int free_ret = PIOc_freedecomp(iosysid, ioid);
+  if(cmp_ret == PIO_NOERR) cmp_ret = free_ret;
+
+  return cmp_ret;
+}
+
 /* Larger per-rank workload used only by the close-time async-write drain
  * test below (test_write_close_drain_hdf5()): with the small MAPLEN_PER_RANK
  * payload the other tests in this file use, the async write thread pool's
@@ -1725,6 +2058,39 @@ int main(int argc, char **argv)
     if ((ret = test_write_multi_dataset_with_holes(iosysid, my_rank, ntasks)))
     {
       LOG_RANK0(my_rank, "test_write_multi_dataset_with_holes() FAILED, ret = %d\n", ret);
+      num_errors++;
+    }
+
+    if ((ret = finalize_iosys(iosysid)))
+      return ret;
+
+    /* Task 1 (2026-12-03-hdf5-mdio-duplicate-varid-fix-plan): regression
+     * tests for the duplicate-varid H5Dwrite_multi() crash fix. Registered
+     * unconditionally (not gated on PIO_USE_HDF5_MULTI_DATASET_IO) - see the
+     * doc comments at test_write_multi_dataset_duplicate_varid_fallback()
+     * and test_write_multi_dataset_mixed_dup_varid_fallback() above. */
+    if ((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                   PIO_REARR_CONTIG, &iosysid)))
+      return ret;
+
+    printf("%d running test_write_multi_dataset_duplicate_varid_fallback()\n", my_rank);
+    if ((ret = test_write_multi_dataset_duplicate_varid_fallback(iosysid, my_rank, ntasks)))
+    {
+      LOG_RANK0(my_rank, "test_write_multi_dataset_duplicate_varid_fallback() FAILED, ret = %d\n", ret);
+      num_errors++;
+    }
+
+    if ((ret = finalize_iosys(iosysid)))
+      return ret;
+
+    if ((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                   PIO_REARR_CONTIG, &iosysid)))
+      return ret;
+
+    printf("%d running test_write_multi_dataset_mixed_dup_varid_fallback()\n", my_rank);
+    if ((ret = test_write_multi_dataset_mixed_dup_varid_fallback(iosysid, my_rank, ntasks)))
+    {
+      LOG_RANK0(my_rank, "test_write_multi_dataset_mixed_dup_varid_fallback() FAILED, ret = %d\n", ret);
       num_errors++;
     }
 

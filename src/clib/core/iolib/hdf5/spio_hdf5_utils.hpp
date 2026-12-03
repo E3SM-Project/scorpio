@@ -93,6 +93,26 @@ int spio_hdf5_get_unlimited_dimlen(iosystem_desc_t *ios, file_desc_t *file,
  */
 #if PIO_USE_HDF5_MULTI_DATASET_IO
 std::string spio_hdf5_md_write_err_varlist(file_desc_t *file, const int *varids, int nvars);
+
+/* Returns true iff any value appears more than once among varids[0..nvars-1].
+ * A multi-dataset HDF5 write/read call (H5Dwrite_multi()/H5Dread_multi())
+ * cannot have the same dataset (variable) appear twice in one batch -
+ * PIOc_write_darray()'s wmulti_buffer can legitimately accumulate several
+ * pending writes to the SAME variable (e.g. several record/frame writes with
+ * no intervening sync) and flush them together as one nvars-sized call, so
+ * both the synchronous write path (write_darray_multi_par(),
+ * pio_darray_int.cpp) and the asynchronous write path
+ * (pio_iosys_async_op_hdf5_write_impl(), spio_async_hdf5_utils.cpp) need to
+ * check this before committing to the batched path, falling back to
+ * immediate per-variable H5Dwrite() for a call whose varids contain a
+ * duplicate. Shared (not static) for the same reason as
+ * spio_hdf5_md_write_err_varlist() above.
+ *
+ * Guarded on PIO_USE_HDF5_MULTI_DATASET_IO since both callers only exist
+ * when that feature is on (same convention as spio_hdf5_md_write_err_varlist()
+ * above).
+ */
+bool spio_hdf5_md_write_has_duplicate_varids(const int *varids, int nvars);
 #endif /* PIO_USE_HDF5_MULTI_DATASET_IO */
 
 /* Inline functions */
