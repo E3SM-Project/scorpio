@@ -116,6 +116,25 @@
  *      async write op, forcing DTConverter::convert() on every variable in
  *      the batched H5Dwrite_multi() call - the async-path counterpart of
  *      test_write_multi_dataset_dtype_conv() (test_darray_hdf5_contig.cpp).
+ *  27. test_hdf5_md_write_async_duplicate_varid_fallback
+ *      (2026-12-03-hdf5-mdio-duplicate-varid-fix-plan Task 2) - the
+ *      async-path (plain write op, BOX rearranger) counterpart of
+ *      test_darray_hdf5_contig.cpp's
+ *      test_write_multi_dataset_duplicate_varid_fallback()/
+ *      test_write_multi_dataset_mixed_dup_varid_fallback(): confirms the
+ *      runtime duplicate-varid detection + fallback to immediate
+ *      per-variable H5Dwrite() fixes the SIGABRT crash in
+ *      pio_iosys_async_op_hdf5_write_impl() when a flushed wmulti_buffer
+ *      batch contains the same variable twice (all-one-variable-repeated,
+ *      then a mixed distinct-plus-duplicate batch), via read-back.
+ *  28. test_hdf5_md_write_async_rearr_duplicate_varid_fallback
+ *      (PIO_USE_ASYNC_WR_REARR additionally required) - the same two
+ *      scenarios as #27, but driven through the rearrange-dispatched path
+ *      (pio_iosys_async_hdf5_rearr_write_op_add() ->
+ *      pio_iosys_async_op_hdf5_rearr_write_impl() ->
+ *      pio_iosys_async_op_hdf5_write_impl()), confirming the fallback also
+ *      works correctly when reached via that second caller, not just the
+ *      plain write op (#27).
  *
  * This file adds tests only - it does not change any production code.
  *
@@ -4086,6 +4105,243 @@ static int test_hdf5_md_write_async_record_frame(MPI_Comm test_comm, int my_rank
   return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
 }
 
+/* ------------------------------------------------------------------------
+ * Scenario 27 (2026-12-03-hdf5-mdio-duplicate-varid-fix-plan Task 2) - the
+ * async-path counterpart of test_darray_hdf5_contig.cpp's
+ * test_write_multi_dataset_duplicate_varid_fallback() /
+ * test_write_multi_dataset_mixed_dup_varid_fallback() (Task 1): a confirmed
+ * SIGABRT crash (an internal HDF5 assertion, H5S__hyper_adjust_s,
+ * H5Shyper.c) in pio_iosys_async_op_hdf5_write_impl() when a single flushed
+ * wmulti_buffer batch contains the SAME variable more than once.
+ * PIOc_write_darray()'s wmulti_buffer legitimately accumulates several
+ * pending writes to one variable (e.g. several record/frame writes with no
+ * intervening sync) and flushes them together as one nvars-sized call -
+ * dispatched here through the plain async write op
+ * (pio_iosys_async_hdf5_write_op_add(), BOX rearranger, so this reaches
+ * pio_iosys_async_op_hdf5_write_impl() regardless of PIO_USE_ASYNC_WR_REARR,
+ * exactly like scenario 22 above) - whose varids[] contains a repeated
+ * entry.
+ *
+ * Covers both of Task 1's scenarios in one test function, on 2 record
+ * variables sharing one file/decomposition:
+ *   - Phase 1 (all-one-variable-repeated): varids[0] written at 3 frames via
+ *     the single-variable PIOc_write_darray() convenience API - NOT
+ *     PIOc_write_darray_multi() - with NO PIOc_sync() between calls, so all
+ *     3 writes accumulate in the same wmb entry and flush together (forced
+ *     by PIOc_sync()) as one call whose varids[] is
+ *     {varids[0], varids[0], varids[0]}.
+ *   - Phase 2 (mixed distinct-plus-duplicate, the Review Focus's mixed
+ *     case): varids[0]@frame3, varids[1]@frame0, varids[0]@frame4, again
+ *     with no intervening sync, flushing one call whose varids[] is
+ *     {varids[0], varids[1], varids[0]}.
+ *
+ * Confirms via read-back of every frame actually written (not just that the
+ * process doesn't crash) that the fallback writes the right data to the
+ * right frame for both phases.
+ * ------------------------------------------------------------------------ */
+#define DUP_VARID_ASYNC_NVARS 2
+#define DUP_VARID_ASYNC_PHASE1_NUM_FRAMES 3
+
+static int test_hdf5_md_write_async_duplicate_varid_fallback(MPI_Comm test_comm, int my_rank, int ntasks)
+{
+  int ret = PIO_NOERR;
+  int iosysid = -1, ioid = -1;
+  char filename[PIO_MAX_NAME + 1];
+  const int gdimlen = MAPLEN_PER_RANK * ntasks;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_md_async_dup_varid_fallback.nc", TEST_NAME);
+
+  if((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                PIO_REARR_BOX, &iosysid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED: "
+      "PIOc_Init_Intracomm() returned %d\n", ret);
+    return ret;
+  }
+
+  if((ret = init_test_decomp(iosysid, my_rank, ntasks, PIO_REARR_BOX, NULL, &ioid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED: "
+      "PIOc_init_decomp() returned %d\n", ret);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  int nerrs = 0;
+  int ncid = -1, recdimid = -1, xdimid = -1;
+  int dimids[2];
+  int varids[DUP_VARID_ASYNC_NVARS];
+  char varname[PIO_MAX_NAME + 1];
+  int format = PIO_IOTYPE_HDF5;
+
+  ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER);
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, "time", PIO_UNLIMITED, &recdimid); }
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, DIM_NAME, (PIO_Offset) gdimlen, &xdimid); }
+  dimids[0] = recdimid;
+  dimids[1] = xdimid;
+  for(int v = 0; (ret == PIO_NOERR) && (v < DUP_VARID_ASYNC_NVARS); v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_md_dup_%d", VAR_NAME, v);
+    ret = PIOc_def_var(ncid, varname, PIO_INT, 2, dimids, &varids[v]);
+  }
+  if(ret == PIO_NOERR){ ret = PIOc_enddef(ncid); }
+
+  if(ret != PIO_NOERR){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED: "
+      "create/def/enddef returned %d\n", ret);
+    if(ncid >= 0){ PIOc_closefile(ncid); }
+    PIOc_freedecomp(iosysid, ioid);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  /* Phase 1: varids[0] written at frames 0..2, no PIOc_sync() in between -
+   * flushed (by the PIOc_sync() below) as one call with
+   * varids = {varids[0], varids[0], varids[0]}. */
+  for(int fidx = 0; fidx < DUP_VARID_ASYNC_PHASE1_NUM_FRAMES; fidx++){
+    if((ret = PIOc_setframe(ncid, varids[0], fidx))){
+      LOG_RANK0(my_rank, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED: "
+        "PIOc_setframe() (phase1) returned %d\n", ret);
+      nerrs++;
+      break;
+    }
+
+    std::vector<int> wdata(MAPLEN_PER_RANK);
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[i] = 10000 * fidx + 1000 * 0 + 100 * my_rank + i;
+    }
+
+    if((ret = PIOc_write_darray(ncid, varids[0], ioid, (PIO_Offset) MAPLEN_PER_RANK, wdata.data(), NULL))){
+      fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_write_darray() (phase1, frame=%d) returned %d\n", my_rank, fidx, ret);
+      nerrs++;
+    }
+  }
+
+  if((ret = PIOc_sync(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+      "PIOc_sync() (phase1) returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  /* Phase 2 (mixed): varids[0]@frame3, varids[1]@frame1, varids[0]@frame4,
+   * no PIOc_sync() in between - flushed (by the PIOc_sync() below) as one
+   * call with varids = {varids[0], varids[1], varids[0]}.
+   *
+   * Deliberately NOT frame 0 for varids[1] here (found while writing this
+   * task's tests, NOT fixed - out of scope for this task's duplicate-varid
+   * fix; documented, not silently fixed, and reported separately): this
+   * function's per-vidx loop reuses ONE shared, mutable vreg_infos across
+   * every vidx in the batch, and gates update_reg_infos_start_frame()'s
+   * starts[0] override on "vdesc->record > 0" (the variable's CURRENT,
+   * most-recently-PIOc_setframe()'d frame, not a per-buffered-write value,
+   * and NOT the ">= 0" sentinel check the sync path's write_darray_multi_par()
+   * uses for the same purpose). When a LATER vidx's variable's current frame
+   * is exactly 0, this skips the override and silently inherits whatever
+   * starts[0] an EARLIER vidx in the same batch left behind (correct only
+   * when vidx 0, or every entry in the batch shares the same variable, which
+   * is why test_hdf5_md_write_async_record_frame() and phase 1 above never
+   * observe it) - confirmed, while first writing this test with
+   * varids[1]@frame0, that this silently drops variable 1's write (read
+   * back as the fill value, not a crash). Avoiding frame 0 for a
+   * non-first-vidx, distinct variable here keeps this task's test focused
+   * on the duplicate-varid fallback it is actually testing. */
+  const int phase2_var[3]   = { 0, 1, 0 };
+  const int phase2_frame[3] = { DUP_VARID_ASYNC_PHASE1_NUM_FRAMES, 1, DUP_VARID_ASYNC_PHASE1_NUM_FRAMES + 1 };
+
+  for(int w = 0; w < 3; w++){
+    int v = phase2_var[w];
+    int frame = phase2_frame[w];
+
+    if((ret = PIOc_setframe(ncid, varids[v], frame))){
+      LOG_RANK0(my_rank, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED: "
+        "PIOc_setframe() (phase2) returned %d\n", ret);
+      nerrs++;
+      break;
+    }
+
+    std::vector<int> wdata(MAPLEN_PER_RANK);
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[i] = 10000 * frame + 1000 * v + 100 * my_rank + i;
+    }
+
+    if((ret = PIOc_write_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, wdata.data(), NULL))){
+      fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_write_darray() (phase2, v=%d, frame=%d) returned %d\n", my_rank, v, frame, ret);
+      nerrs++;
+    }
+  }
+
+  if((ret = PIOc_sync(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+      "PIOc_sync() (phase2) returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  /* Read back every frame actually written and confirm it landed correctly -
+   * a broken fallback could easily write the right data to the wrong frame. */
+  for(int fidx = 0; fidx < DUP_VARID_ASYNC_PHASE1_NUM_FRAMES; fidx++){
+    if((ret = PIOc_setframe(ncid, varids[0], fidx))){
+      fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_setframe() (readback phase1) returned %d\n", my_rank, ret);
+      nerrs++;
+      continue;
+    }
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if((ret = PIOc_read_darray(ncid, varids[0], ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+      fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_read_darray() (phase1, frame=%d) returned %d\n", my_rank, fidx, ret);
+      nerrs++;
+      continue;
+    }
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 10000 * fidx + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+          "phase1 frame=%d rdata[%d] (%d) != expected (%d) - duplicate-varid fallback wrote the "
+          "wrong data (or to the wrong frame)?\n", my_rank, fidx, i, rdata[i], expected);
+        nerrs++;
+      }
+    }
+  }
+
+  for(int w = 0; w < 3; w++){
+    int v = phase2_var[w];
+    int frame = phase2_frame[w];
+
+    if((ret = PIOc_setframe(ncid, varids[v], frame))){
+      fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_setframe() (readback phase2) returned %d\n", my_rank, ret);
+      nerrs++;
+      continue;
+    }
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if((ret = PIOc_read_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+      fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_read_darray() (phase2, v=%d, frame=%d) returned %d\n", my_rank, v, frame, ret);
+      nerrs++;
+      continue;
+    }
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 10000 * frame + 1000 * v + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        fprintf(stderr, "test_hdf5_md_write_async_duplicate_varid_fallback() FAILED (rank %d): "
+          "phase2 v=%d frame=%d rdata[%d] (%d) != expected (%d) - mixed duplicate-varid fallback "
+          "wrote the wrong data (or to the wrong frame/variable)?\n",
+          my_rank, v, frame, i, rdata[i], expected);
+        nerrs++;
+      }
+    }
+  }
+
+  PIOc_closefile(ncid);
+  PIOc_freedecomp(iosysid, ioid);
+  finalize_iosys(iosysid);
+
+  if(my_rank == 0){
+    remove(filename);
+  }
+
+  return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
+}
+
 #if PIO_USE_ASYNC_WR_REARR
 /* ------------------------------------------------------------------------
  * Scenario 25: multiple variables sharing a CONTIG decomposition, written
@@ -4203,6 +4459,227 @@ static int test_hdf5_md_write_async_rearr_combined(MPI_Comm test_comm, int my_ra
           "var %d rdata[%d] (%d) != expected (%d)\n", my_rank, v, i, rdata[i], expected);
         nerrs++;
         break;
+      }
+    }
+  }
+
+  PIOc_closefile(ncid);
+  PIOc_freedecomp(iosysid, ioid);
+  finalize_iosys(iosysid);
+
+  if(my_rank == 0){
+    remove(filename);
+  }
+
+  return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
+}
+
+/* ------------------------------------------------------------------------
+ * Scenario 28 (2026-12-03-hdf5-mdio-duplicate-varid-fix-plan Task 2) - the
+ * rearrange-dispatched-path (PIO_USE_ASYNC_WR_REARR) counterpart of scenario
+ * 27 above, mirroring test_hdf5_md_write_async_rearr_combined()'s (scenario
+ * 25) CONTIG setup so this call chain is
+ * (pio_iosys_async_hdf5_rearr_write_op_add() ->
+ * pio_iosys_async_op_hdf5_rearr_write_impl() ->
+ * pio_iosys_async_op_hdf5_write_impl()) - the SAME two scenarios (all-one-
+ * variable-repeated, then mixed distinct-plus-duplicate) as scenario 27, but
+ * confirming the duplicate-varid fallback also works correctly when reached
+ * via this second caller, not just the plain write op.
+ *
+ * num_io_procs == 1: see test_hdf5_md_write_async_rearr_combined()'s
+ * matching comment (CONTIG + HDF5 + niotasks > 1 + a decomposed read hits a
+ * separate, pre-existing, out-of-scope bug unrelated to this plan).
+ * ------------------------------------------------------------------------ */
+static int test_hdf5_md_write_async_rearr_duplicate_varid_fallback(MPI_Comm test_comm, int my_rank, int ntasks)
+{
+  int ret = PIO_NOERR;
+  int iosysid = -1, ioid = -1;
+  char filename[PIO_MAX_NAME + 1];
+  const int num_io_procs = 1;
+  const int gdimlen = MAPLEN_PER_RANK * ntasks;
+
+  snprintf(filename, PIO_MAX_NAME + 1, "%s_md_async_rearr_dup_varid_fallback.nc", TEST_NAME);
+
+  if((ret = PIOc_Init_Intracomm(test_comm, num_io_procs, STRIDE1, BASE0,
+                                PIO_REARR_CONTIG, &iosysid))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED: "
+      "PIOc_Init_Intracomm() returned %d\n", ret);
+    return ret;
+  }
+
+  std::vector<PIO_Offset> compmap(MAPLEN_PER_RANK);
+  std::iota(compmap.begin(), compmap.end(),
+            static_cast<PIO_Offset>(my_rank * MAPLEN_PER_RANK + 1));
+  if((ret = PIOc_init_decomp(iosysid, PIO_INT, NDIM1, &gdimlen, MAPLEN_PER_RANK,
+                             compmap.data(), &ioid, PIO_REARR_CONTIG, NULL, NULL))){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED: "
+      "PIOc_init_decomp() returned %d\n", ret);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  int nerrs = 0;
+  int ncid = -1, recdimid = -1, xdimid = -1;
+  int dimids[2];
+  int varids[DUP_VARID_ASYNC_NVARS];
+  char varname[PIO_MAX_NAME + 1];
+  int format = PIO_IOTYPE_HDF5;
+
+  ret = PIOc_createfile(iosysid, &ncid, &format, filename, PIO_CLOBBER);
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, "time", PIO_UNLIMITED, &recdimid); }
+  if(ret == PIO_NOERR){ ret = PIOc_def_dim(ncid, DIM_NAME, (PIO_Offset) gdimlen, &xdimid); }
+  dimids[0] = recdimid;
+  dimids[1] = xdimid;
+  for(int v = 0; (ret == PIO_NOERR) && (v < DUP_VARID_ASYNC_NVARS); v++){
+    snprintf(varname, PIO_MAX_NAME + 1, "%s_md_rearr_dup_%d", VAR_NAME, v);
+    ret = PIOc_def_var(ncid, varname, PIO_INT, 2, dimids, &varids[v]);
+  }
+  if(ret == PIO_NOERR){ ret = PIOc_enddef(ncid); }
+
+  if(ret != PIO_NOERR){
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED: "
+      "create/def/enddef returned %d\n", ret);
+    if(ncid >= 0){ PIOc_closefile(ncid); }
+    PIOc_freedecomp(iosysid, ioid);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  /* Phase 1: varids[0] written at frames 0..2, no PIOc_sync() in between -
+   * flushed (by the PIOc_sync() below) as one call with
+   * varids = {varids[0], varids[0], varids[0]}. */
+  for(int fidx = 0; fidx < DUP_VARID_ASYNC_PHASE1_NUM_FRAMES; fidx++){
+    if((ret = PIOc_setframe(ncid, varids[0], fidx))){
+      LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED: "
+        "PIOc_setframe() (phase1) returned %d\n", ret);
+      nerrs++;
+      break;
+    }
+
+    std::vector<int> wdata(MAPLEN_PER_RANK);
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[i] = 10000 * fidx + 1000 * 0 + 100 * my_rank + i;
+    }
+
+    if((ret = PIOc_write_darray(ncid, varids[0], ioid, (PIO_Offset) MAPLEN_PER_RANK, wdata.data(), NULL))){
+      fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_write_darray() (phase1, frame=%d) returned %d\n", my_rank, fidx, ret);
+      nerrs++;
+    }
+  }
+
+  if((ret = PIOc_sync(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+      "PIOc_sync() (phase1) returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  /* Phase 2 (mixed): varids[0]@frame3, varids[1]@frame1, varids[0]@frame4,
+   * no PIOc_sync() in between - flushed (by the PIOc_sync() below) as one
+   * call with varids = {varids[0], varids[1], varids[0]}.
+   *
+   * Deliberately NOT frame 0 for varids[1] here (found while writing this
+   * task's tests, NOT fixed - out of scope for this task's duplicate-varid
+   * fix; documented, not silently fixed, and reported separately): this
+   * function's per-vidx loop reuses ONE shared, mutable vreg_infos across
+   * every vidx in the batch, and gates update_reg_infos_start_frame()'s
+   * starts[0] override on "vdesc->record > 0" (the variable's CURRENT,
+   * most-recently-PIOc_setframe()'d frame, not a per-buffered-write value,
+   * and NOT the ">= 0" sentinel check the sync path's write_darray_multi_par()
+   * uses for the same purpose). When a LATER vidx's variable's current frame
+   * is exactly 0, this skips the override and silently inherits whatever
+   * starts[0] an EARLIER vidx in the same batch left behind (correct only
+   * when vidx 0, or every entry in the batch shares the same variable, which
+   * is why test_hdf5_md_write_async_record_frame() and phase 1 above never
+   * observe it) - confirmed, while first writing this test with
+   * varids[1]@frame0, that this silently drops variable 1's write (read
+   * back as the fill value, not a crash). Avoiding frame 0 for a
+   * non-first-vidx, distinct variable here keeps this task's test focused
+   * on the duplicate-varid fallback it is actually testing. */
+  const int phase2_var[3]   = { 0, 1, 0 };
+  const int phase2_frame[3] = { DUP_VARID_ASYNC_PHASE1_NUM_FRAMES, 1, DUP_VARID_ASYNC_PHASE1_NUM_FRAMES + 1 };
+
+  for(int w = 0; w < 3; w++){
+    int v = phase2_var[w];
+    int frame = phase2_frame[w];
+
+    if((ret = PIOc_setframe(ncid, varids[v], frame))){
+      LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED: "
+        "PIOc_setframe() (phase2) returned %d\n", ret);
+      nerrs++;
+      break;
+    }
+
+    std::vector<int> wdata(MAPLEN_PER_RANK);
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      wdata[i] = 10000 * frame + 1000 * v + 100 * my_rank + i;
+    }
+
+    if((ret = PIOc_write_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, wdata.data(), NULL))){
+      fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_write_darray() (phase2, v=%d, frame=%d) returned %d\n", my_rank, v, frame, ret);
+      nerrs++;
+    }
+  }
+
+  if((ret = PIOc_sync(ncid))){
+    fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+      "PIOc_sync() (phase2) returned %d\n", my_rank, ret);
+    nerrs++;
+  }
+
+  /* Read back every frame actually written and confirm it landed correctly -
+   * a broken fallback could easily write the right data to the wrong frame. */
+  for(int fidx = 0; fidx < DUP_VARID_ASYNC_PHASE1_NUM_FRAMES; fidx++){
+    if((ret = PIOc_setframe(ncid, varids[0], fidx))){
+      fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_setframe() (readback phase1) returned %d\n", my_rank, ret);
+      nerrs++;
+      continue;
+    }
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if((ret = PIOc_read_darray(ncid, varids[0], ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+      fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_read_darray() (phase1, frame=%d) returned %d\n", my_rank, fidx, ret);
+      nerrs++;
+      continue;
+    }
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 10000 * fidx + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+          "phase1 frame=%d rdata[%d] (%d) != expected (%d) - duplicate-varid fallback wrote the "
+          "wrong data (or to the wrong frame)?\n", my_rank, fidx, i, rdata[i], expected);
+        nerrs++;
+      }
+    }
+  }
+
+  for(int w = 0; w < 3; w++){
+    int v = phase2_var[w];
+    int frame = phase2_frame[w];
+
+    if((ret = PIOc_setframe(ncid, varids[v], frame))){
+      fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_setframe() (readback phase2) returned %d\n", my_rank, ret);
+      nerrs++;
+      continue;
+    }
+    std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+    if((ret = PIOc_read_darray(ncid, varids[v], ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+      fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+        "PIOc_read_darray() (phase2, v=%d, frame=%d) returned %d\n", my_rank, v, frame, ret);
+      nerrs++;
+      continue;
+    }
+    for(int i = 0; i < MAPLEN_PER_RANK; i++){
+      int expected = 10000 * frame + 1000 * v + 100 * my_rank + i;
+      if(rdata[i] != expected){
+        fprintf(stderr, "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() FAILED (rank %d): "
+          "phase2 v=%d frame=%d rdata[%d] (%d) != expected (%d) - mixed duplicate-varid fallback "
+          "wrote the wrong data (or to the wrong frame/variable)?\n",
+          my_rank, v, frame, i, rdata[i], expected);
+        nerrs++;
       }
     }
   }
@@ -4356,11 +4833,18 @@ int main(int argc, char **argv)
     RUN_SCENARIO(test_hdf5_md_write_async_record_frame(test_comm, my_rank, ntasks),
                  "test_hdf5_md_write_async_record_frame");
 
+    RUN_SCENARIO(test_hdf5_md_write_async_duplicate_varid_fallback(test_comm, my_rank, ntasks),
+                 "test_hdf5_md_write_async_duplicate_varid_fallback");
+
 #if PIO_USE_ASYNC_WR_REARR
     RUN_SCENARIO(test_hdf5_md_write_async_rearr_combined(test_comm, my_rank, ntasks),
                  "test_hdf5_md_write_async_rearr_combined");
+
+    RUN_SCENARIO(test_hdf5_md_write_async_rearr_duplicate_varid_fallback(test_comm, my_rank, ntasks),
+                 "test_hdf5_md_write_async_rearr_duplicate_varid_fallback");
 #else
-    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_combined() SKIPPED "
+    LOG_RANK0(my_rank, "test_hdf5_md_write_async_rearr_combined() and "
+      "test_hdf5_md_write_async_rearr_duplicate_varid_fallback() SKIPPED "
       "(PIO_USE_ASYNC_WR_REARR is disabled in this build)\n");
 #endif
 #else
