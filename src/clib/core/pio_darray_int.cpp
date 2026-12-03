@@ -150,6 +150,70 @@ int spio_find_start_count(int ndims, const int *dimlen, int fndims, var_desc_t *
     return PIO_NOERR;
 }
 
+#ifdef _HDF5
+/* Write one dataset (variable) to file immediately via a single H5Dwrite()
+ * call, then release its two dataspaces - the "write one dataset
+ * immediately" logic used by write_darray_multi_par()'s HDF5 case
+ * (PIO_IOTYPE_HDF5/PIO_IOTYPE_HDF5C), in exactly one place:
+ *
+ *  - When PIO_USE_HDF5_MULTI_DATASET_IO is OFF, every variable in a
+ *    write_darray_multi_par() call is written this way.
+ *  - When PIO_USE_HDF5_MULTI_DATASET_IO is ON, this is used only as the
+ *    runtime fallback for a call whose varids[] contain a duplicate (the
+ *    same dataset appearing twice, e.g. several buffered record/frame
+ *    writes to one variable flushed together), which H5Dwrite_multi()
+ *    cannot batch - see spio_hdf5_md_write_has_duplicate_varids().
+ *
+ * mem_space_id and file_space_id are consumed by this call: both are
+ * H5Sclose()d here (regardless of whether the write itself succeeds),
+ * matching the behavior this helper replaces. Returns PIO_NOERR on success,
+ * or the return value of pio_err() (describing the specific HDF5 call that
+ * failed) otherwise. nvars/varid are passed through only to keep the error
+ * messages identical to the ones this logic used to report inline.
+ */
+static int spio_hdf5_write_one_dataset_now(iosystem_desc_t *ios, file_desc_t *file, int nvars,
+                                            int varid, hid_t file_var_ntype_id, hid_t mem_space_id,
+                                            hid_t file_space_id, const void *wbuf)
+{
+    if (H5Dwrite(file->hdf5_vars[varid].hdf5_dataset_id, file_var_ntype_id, mem_space_id, file_space_id,
+                 file->dxplid_coll, wbuf) < 0)
+    {
+        return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                       "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
+                       "The low level (HDF5) I/O library call failed to write the dataset associated with variable (%s, varid=%d)",
+                       nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varid), varid);
+    }
+
+#if SPIO_HDF5_FLUSH_AFTER_COLL_WR
+    if(H5Fflush(file->hdf5_file_id, H5F_SCOPE_LOCAL) < 0){
+      H5Eprint2(H5E_DEFAULT, stderr);
+      return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                     "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
+                     "The low level (HDF5) I/O library call failed to flush the dataset associated with variable (%s, varid=%d)",
+                     nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varid), varid);
+    }
+#endif
+
+    if (H5Sclose(file_space_id) < 0)
+    {
+        return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                       "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
+                       "The low level (HDF5) I/O library call failed to release a dataspace copied from the dataset associated with variable (%s, varid=%d)",
+                       nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varid), varid);
+    }
+
+    if (H5Sclose(mem_space_id) < 0)
+    {
+        return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                       "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
+                       "The low level (HDF5) I/O library call failed to release a simple (or NULL) dataspace for variable (%s, varid=%d)",
+                       nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varid), varid);
+    }
+
+    return PIO_NOERR;
+}
+#endif /* _HDF5 */
+
 /**
  * Write a set of one or more aggregated arrays to output file. This
  * function is only used with parallel-netcdf and netcdf-4 parallel
@@ -496,14 +560,28 @@ int write_darray_multi_par(file_desc_t *file, int nvars, int fndims, const int *
                     /* Batch all nvars datasets sharing this decomposition into a
                      * single H5Dwrite_multi() call below instead of one H5Dwrite()
                      * call per variable - see the push_back() calls inside the loop
-                     * below and the H5Dwrite_multi() call after it. */
+                     * below and the H5Dwrite_multi() call after it.
+                     *
+                     * EXCEPT: PIOc_write_darray()'s wmulti_buffer can legitimately
+                     * flush several pending writes to the SAME variable (e.g. several
+                     * record/frame writes with no intervening sync) as one nvars-sized
+                     * call with varids[] containing a repeated entry.
+                     * H5Dwrite_multi() cannot have the same dataset appear twice in one
+                     * batch (confirmed: it aborts the whole process via an internal
+                     * HDF5 assertion), so when that happens for this call, fall back to
+                     * writing every variable immediately (exactly the #else/OFF-build
+                     * behavior) instead of batching - see use_md_write below. */
+                    bool use_md_write = !spio_hdf5_md_write_has_duplicate_varids(varids, nvars);
                     std::vector<hid_t> md_dset_ids, md_mem_type_ids, md_mem_space_ids, md_file_space_ids;
                     std::vector<const void*> md_bufs;
-                    md_dset_ids.reserve(nvars);
-                    md_mem_type_ids.reserve(nvars);
-                    md_mem_space_ids.reserve(nvars);
-                    md_file_space_ids.reserve(nvars);
-                    md_bufs.reserve(nvars);
+                    if (use_md_write)
+                    {
+                        md_dset_ids.reserve(nvars);
+                        md_mem_type_ids.reserve(nvars);
+                        md_mem_space_ids.reserve(nvars);
+                        md_file_space_ids.reserve(nvars);
+                        md_bufs.reserve(nvars);
+                    }
 #endif
                     /* For each variable to be written. */
                     for (int nv = 0; nv < nvars; nv++)
@@ -622,120 +700,112 @@ int write_darray_multi_par(file_desc_t *file, int nvars, int fndims, const int *
                         }
 
 #if PIO_USE_HDF5_MULTI_DATASET_IO
-                        /* Defer the write: collect this variable's dataset/type/space/buffer
-                         * into the md_* arrays declared above and write all nvars datasets
-                         * together, after this loop, in a single H5Dwrite_multi() call.
-                         *
-                         * wbuf is safe to hold onto past this loop iteration, until the
-                         * batched call below runs: it is either bufptr itself - an offset
-                         * into iobuf, which is stable for this whole function's lifetime -
-                         * or a freshly bget()-allocated conversion buffer returned by
-                         * DTConverter::convert() above, which is retained (not reused or
-                         * overwritten) until DTConverter::free(ncid) runs elsewhere, well
-                         * after this function returns. So holding nvars such pointers here
-                         * until after the batched call is exactly as safe as the unbatched
-                         * (#else) code below already holding one such pointer implicitly
-                         * across its own per-variable H5Dwrite()/H5Fflush() calls.
-                         */
-                        md_dset_ids.push_back(file->hdf5_vars[varids[nv]].hdf5_dataset_id);
-                        md_mem_type_ids.push_back(file_var_ntype_id);
-                        md_mem_space_ids.push_back(mem_space_id);
-                        md_file_space_ids.push_back(file_space_id);
-                        md_bufs.push_back(wbuf);
+                        if (use_md_write)
+                        {
+                          /* Defer the write: collect this variable's dataset/type/space/buffer
+                           * into the md_* arrays declared above and write all nvars datasets
+                           * together, after this loop, in a single H5Dwrite_multi() call.
+                           *
+                           * wbuf is safe to hold onto past this loop iteration, until the
+                           * batched call below runs: it is either bufptr itself - an offset
+                           * into iobuf, which is stable for this whole function's lifetime -
+                           * or a freshly bget()-allocated conversion buffer returned by
+                           * DTConverter::convert() above, which is retained (not reused or
+                           * overwritten) until DTConverter::free(ncid) runs elsewhere, well
+                           * after this function returns. So holding nvars such pointers here
+                           * until after the batched call is exactly as safe as the unbatched
+                           * (#else) code below already holding one such pointer implicitly
+                           * across its own per-variable H5Dwrite()/H5Fflush() calls.
+                           */
+                          md_dset_ids.push_back(file->hdf5_vars[varids[nv]].hdf5_dataset_id);
+                          md_mem_type_ids.push_back(file_var_ntype_id);
+                          md_mem_space_ids.push_back(mem_space_id);
+                          md_file_space_ids.push_back(file_space_id);
+                          md_bufs.push_back(wbuf);
+                        }
+                        else
+                        {
+                          /* This call's varids[] contain a duplicate (the same dataset
+                           * appearing more than once, e.g. several buffered record/frame
+                           * writes to one variable flushed together) - H5Dwrite_multi()
+                           * cannot batch that, so write this variable immediately instead,
+                           * exactly as the #else/OFF-build path below does. */
+                          if ((ierr = spio_hdf5_write_one_dataset_now(ios, file, nvars, varids[nv], file_var_ntype_id,
+                                                                       mem_space_id, file_space_id, wbuf)) != PIO_NOERR)
+                          {
+                              return ierr;
+                          }
+                        }
 #else
-                        if (H5Dwrite(file->hdf5_vars[varids[nv]].hdf5_dataset_id, file_var_ntype_id, mem_space_id, file_space_id,
-                                     file->dxplid_coll, wbuf) < 0)
+                        if ((ierr = spio_hdf5_write_one_dataset_now(ios, file, nvars, varids[nv], file_var_ntype_id,
+                                                                     mem_space_id, file_space_id, wbuf)) != PIO_NOERR)
                         {
-                            return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
-                                           "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
-                                           "The low level (HDF5) I/O library call failed to write the dataset associated with variable (%s, varid=%d)",
-                                           nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varids[nv]), varids[nv]);
-                        }
-
-#if SPIO_HDF5_FLUSH_AFTER_COLL_WR
-                        if(H5Fflush(file->hdf5_file_id, H5F_SCOPE_LOCAL) < 0){
-                          H5Eprint2(H5E_DEFAULT, stderr);
-                          return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
-                                         "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
-                                         "The low level (HDF5) I/O library call failed to flush the dataset associated with variable (%s, varid=%d)",
-                                         nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varids[nv]), varids[nv]);
-                        }
-#endif
-
-                        if (H5Sclose(file_space_id) < 0)
-                        {
-                            return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
-                                           "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
-                                           "The low level (HDF5) I/O library call failed to release a dataspace copied from the dataset associated with variable (%s, varid=%d)",
-                                           nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varids[nv]), varids[nv]);
-                        }
-
-                        if (H5Sclose(mem_space_id) < 0)
-                        {
-                            return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
-                                           "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
-                                           "The low level (HDF5) I/O library call failed to release a simple (or NULL) dataspace for variable (%s, varid=%d)",
-                                           nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varids[nv]), varids[nv]);
+                            return ierr;
                         }
 #endif
                     }
 
 #if PIO_USE_HDF5_MULTI_DATASET_IO
-                    /* Every rank in is_sync_io_proc() runs the identical for(nv...) loop
-                     * above with the same nvars, so every rank is guaranteed to have pushed
-                     * exactly nvars entries onto each md_* array by this point. This assert
-                     * is a correctness backstop (fail loudly instead of silently calling a
-                     * mismatched collective), not a response to an identified divergence
-                     * risk. */
-                    assert(md_dset_ids.size() == static_cast<std::size_t>(nvars));
-                    if (H5Dwrite_multi(static_cast<size_t>(nvars), md_dset_ids.data(), md_mem_type_ids.data(),
-                                        md_mem_space_ids.data(), md_file_space_ids.data(),
-                                        file->dxplid_coll, md_bufs.data()) < 0)
+                    if (use_md_write)
                     {
-                        return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
-                                       "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 "
-                                       "iotype failed. The low level (HDF5) I/O library call failed to write a batch "
-                                       "of %d datasets in a single H5Dwrite_multi() call (variables: %s)",
-                                       nvars, pio_get_fname_from_file(file), file->pio_ncid, nvars,
-                                       spio_hdf5_md_write_err_varlist(file, varids, nvars).c_str());
-                    }
+                        /* Every rank in is_sync_io_proc() runs the identical for(nv...) loop
+                         * above with the same nvars, so every rank is guaranteed to have pushed
+                         * exactly nvars entries onto each md_* array by this point. This assert
+                         * is a correctness backstop (fail loudly instead of silently calling a
+                         * mismatched collective), not a response to an identified divergence
+                         * risk. */
+                        assert(md_dset_ids.size() == static_cast<std::size_t>(nvars));
+                        if (H5Dwrite_multi(static_cast<size_t>(nvars), md_dset_ids.data(), md_mem_type_ids.data(),
+                                            md_mem_space_ids.data(), md_file_space_ids.data(),
+                                            file->dxplid_coll, md_bufs.data()) < 0)
+                        {
+                            return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                                           "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 "
+                                           "iotype failed. The low level (HDF5) I/O library call failed to write a batch "
+                                           "of %d datasets in a single H5Dwrite_multi() call (variables: %s)",
+                                           nvars, pio_get_fname_from_file(file), file->pio_ncid, nvars,
+                                           spio_hdf5_md_write_err_varlist(file, varids, nvars).c_str());
+                        }
 
 #if SPIO_HDF5_FLUSH_AFTER_COLL_WR
-                    /* Flush ONCE for the whole batch, not once per variable - this changes the
-                     * flush count from nvars to 1 relative to the per-variable (#else) path,
-                     * which is the correct behavior for "flush after [the] collective write"
-                     * when there is now one collective write instead of nvars, but is a real,
-                     * deliberate behavior change worth this comment (and the commit message)
-                     * stating explicitly. */
-                    if(H5Fflush(file->hdf5_file_id, H5F_SCOPE_LOCAL) < 0){
-                      H5Eprint2(H5E_DEFAULT, stderr);
-                      return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
-                                     "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 "
-                                     "iotype failed. The low level (HDF5) I/O library call failed to flush after a "
-                                     "batched H5Dwrite_multi() call (variables: %s)",
-                                     nvars, pio_get_fname_from_file(file), file->pio_ncid,
-                                     spio_hdf5_md_write_err_varlist(file, varids, nvars).c_str());
-                    }
+                        /* Flush ONCE for the whole batch, not once per variable - this changes the
+                         * flush count from nvars to 1 relative to the per-variable (#else) path,
+                         * which is the correct behavior for "flush after [the] collective write"
+                         * when there is now one collective write instead of nvars, but is a real,
+                         * deliberate behavior change worth this comment (and the commit message)
+                         * stating explicitly. */
+                        if(H5Fflush(file->hdf5_file_id, H5F_SCOPE_LOCAL) < 0){
+                          H5Eprint2(H5E_DEFAULT, stderr);
+                          return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                                         "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 "
+                                         "iotype failed. The low level (HDF5) I/O library call failed to flush after a "
+                                         "batched H5Dwrite_multi() call (variables: %s)",
+                                         nvars, pio_get_fname_from_file(file), file->pio_ncid,
+                                         spio_hdf5_md_write_err_varlist(file, varids, nvars).c_str());
+                        }
 #endif
 
-                    for (int i = 0; i < nvars; i++)
-                    {
-                        if (H5Sclose(md_file_space_ids[i]) < 0)
+                        for (int i = 0; i < nvars; i++)
                         {
-                            return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
-                                           "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
-                                           "The low level (HDF5) I/O library call failed to release a dataspace copied from the dataset associated with variable (%s, varid=%d)",
-                                           nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varids[i]), varids[i]);
-                        }
+                            if (H5Sclose(md_file_space_ids[i]) < 0)
+                            {
+                                return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                                               "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
+                                               "The low level (HDF5) I/O library call failed to release a dataspace copied from the dataset associated with variable (%s, varid=%d)",
+                                               nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varids[i]), varids[i]);
+                            }
 
-                        if (H5Sclose(md_mem_space_ids[i]) < 0)
-                        {
-                            return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
-                                           "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
-                                           "The low level (HDF5) I/O library call failed to release a simple (or NULL) dataspace for variable (%s, varid=%d)",
-                                           nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varids[i]), varids[i]);
+                            if (H5Sclose(md_mem_space_ids[i]) < 0)
+                            {
+                                return pio_err(ios, file, PIO_EHDF5ERR, __FILE__, __LINE__,
+                                               "Writing variables (number of variables = %d) to file (%s, ncid=%d) using HDF5 iotype failed. "
+                                               "The low level (HDF5) I/O library call failed to release a simple (or NULL) dataspace for variable (%s, varid=%d)",
+                                               nvars, pio_get_fname_from_file(file), file->pio_ncid, pio_get_vname_from_file(file, varids[i]), varids[i]);
+                            }
                         }
-                    }
+                    } /* endif (use_md_write) - else every variable was already written and
+                       * closed immediately inside the for(nv...) loop above via
+                       * spio_hdf5_write_one_dataset_now(). */
 #endif
 
                     /* Free resources. */
