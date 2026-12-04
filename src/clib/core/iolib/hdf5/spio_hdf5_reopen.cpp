@@ -1175,22 +1175,15 @@ int spio_hdf5_reopen(iosystem_desc_t *ios, file_desc_t *file, const char *filena
      *
      * On cross-thread safety (this reopen runs on the calling/main thread
      * while, in a PIO_USE_ASYNC_WR_THREAD build, HDF5 writes for other files
-     * can be issued from async-op worker threads): the load-bearing
-     * invariant is that PIOc_openfile_retry_impl() calls
-     * spio_wait_all_hdf5_async_ops(ios->iosysid) UNCONDITIONALLY at
-     * pioc_support.cpp:4698, strictly before it reaches the native-reopen
-     * block at pioc_support.cpp:4900 that calls this function. Every rank
-     * therefore drains its async-op thread pool before any rank can reach
-     * the collective H5Fopen() below, which makes this reopen a true join
-     * point: there is no concurrent worker-thread HDF5 or MPI activity
-     * anywhere in the comm while it runs, hence no racing MPI_Comm_dup and
-     * no concurrent access to HDF5's global state. That HDF5/MPI internally
-     * dup the supplied comm into a private handle is also true, and is
-     * necessary, but it is not by itself sufficient - it says nothing about
-     * concurrent HDF5 global-state access. NOTE: if that drain is ever made
-     * conditional - as its immediate neighbour, the lock-file wait at
-     * pioc_support.cpp:4687-4692, already is (read-only reopens only) - this
-     * safety argument must be revisited.
+     * can be issued concurrently from async-op worker threads): this is
+     * relied upon to be safe because MPI is initialized with
+     * MPI_THREAD_MULTIPLE (spio_check_mpi_thread_multiple()), the main and
+     * worker threads use distinct communicators, and the HDF5 library is
+     * thread-safe. Ops on the SAME file are ordered by
+     * PIOc_openfile_retry_impl(), which calls spio_close_soft_closed_file()
+     * (and, for read-only opens, spio_wait_on_async_lock_file()) before it
+     * reaches this function. NOTE: PIOc_openfile_retry_impl() no longer
+     * drains all pending async ops in the iosystem before this reopen.
      */
     for(int i = 0; i < file->hdf5_num_dims; i++){
       /* Skip a has_coord_var dim: its id is the vars-array entry's id and is

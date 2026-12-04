@@ -2886,15 +2886,10 @@ int spio_createfile_int(int iosysid, int *ncidp, const int *iotype, const char *
          iosysid, *iotype, filename, mode));
 
 #if PIO_USE_ASYNC_WR_THREAD
-    /* FIXME: Relax this wait */
-    if((*iotype != PIO_IOTYPE_HDF5) && (*iotype != PIO_IOTYPE_HDF5C)){
-      ierr = spio_wait_all_hdf5_async_ops(ios->iosysid);
-      if(ierr != PIO_NOERR){
-        return pio_err(ios, NULL, ierr, __FILE__, __LINE__,
-                        "Creating file (%s) failed. Error waiting on all pending asynchronous HDF5 ops", filename);
-      }
-    }
-
+    /* No iosystem-wide wait on pending async ops here: MPI is initialized with
+     * MPI_THREAD_MULTIPLE and HDF5 is thread-safe, so ops on other files can
+     * proceed concurrently. Ordering w.r.t. a previous (soft closed) file with
+     * the same name is enforced by spio_close_soft_closed_file() below */
     ierr = spio_close_soft_closed_file(filename);
     if(ierr != PIO_NOERR){
       return pio_err(ios, NULL, PIO_ENOMEM, __FILE__, __LINE__,
@@ -4716,14 +4711,10 @@ int PIOc_openfile_retry_impl(int iosysid, int *ncidp, int *iotype, const char *f
     }
   }
 
-  /* To wait on all hdf5 async ops (for debugging),
-   * ierr = spio_wait_all_hdf5_async_ops(ios->iosysid);
-   */
-  ierr = spio_wait_all_hdf5_async_ops(ios->iosysid);
-  if(ierr != PIO_NOERR){
-    return pio_err(ios, NULL, ierr, __FILE__, __LINE__,
-                    "Creating file (%s) failed. Error waiting on async ops", filename);
-  }
+  /* No iosystem-wide wait on pending async ops here (see PIOc_createfile()).
+   * Same-file ordering is enforced by spio_close_soft_closed_file() and
+   * spio_wait_on_async_lock_file() above. To wait on all hdf5 async ops (for
+   * debugging) call spio_wait_all_hdf5_async_ops(ios->iosysid) */
 #endif
 
   /* Allocate space for the file info. */

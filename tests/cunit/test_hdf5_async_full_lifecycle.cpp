@@ -4698,6 +4698,139 @@ static int test_hdf5_md_write_async_rearr_duplicate_varid_fallback(MPI_Comm test
 
 #endif /* PIO_USE_ASYNC_WR_THREAD && PIO_USE_HDF5_MULTI_DATASET_IO */
 
+/* ------------------------------------------------------------------------
+ * Scenario: creating/opening a file does not wait for (or corrupt) async
+ * writes that are still pending on OTHER files, and a reopen of a file that
+ * was just (soft) closed still sees all of its data.
+ *
+ * PIOc_createfile()/PIOc_openfile() no longer drain every pending HDF5 async
+ * op in the iosystem; same-file ordering comes from
+ * spio_close_soft_closed_file() and spio_wait_on_async_lock_file().
+ * ------------------------------------------------------------------------ */
+static int check_read_file(int iosysid, int ioid, const char *filename, int iotype,
+                           const std::vector<int> &expected, int my_rank)
+{
+  int ncid = -1, varid = -1, ret = PIO_NOERR;
+  std::vector<int> rdata(MAPLEN_PER_RANK, -1);
+
+  if((ret = PIOc_openfile(iosysid, &ncid, &iotype, filename, PIO_NOWRITE))){
+    fprintf(stderr, "check_read_file() FAILED (rank %d): opening %s returned %d\n",
+            my_rank, filename, ret);
+    return 1;
+  }
+  if((ret = PIOc_inq_varid(ncid, VAR_NAME, &varid)) ||
+     (ret = PIOc_read_darray(ncid, varid, ioid, (PIO_Offset) MAPLEN_PER_RANK, rdata.data()))){
+    fprintf(stderr, "check_read_file() FAILED (rank %d): reading %s returned %d\n",
+            my_rank, filename, ret);
+    PIOc_closefile(ncid);
+    return 1;
+  }
+  PIOc_closefile(ncid);
+
+  for(int i = 0; i < MAPLEN_PER_RANK; i++){
+    if(rdata[i] != expected[i]){
+      fprintf(stderr, "check_read_file() FAILED (rank %d): %s rdata[%d] (%d) != expected (%d)\n",
+              my_rank, filename, i, rdata[i], expected[i]);
+      return 1;
+    }
+  }
+
+  return 0;
+}
+
+static int test_open_create_while_other_file_async_pending(MPI_Comm test_comm, int my_rank, int ntasks)
+{
+  int ret = PIO_NOERR, nerrs = 0;
+  int iosysid = -1, ioid = -1, gdimlen = 0;
+  char fileA[PIO_MAX_NAME + 1], fileB[PIO_MAX_NAME + 1], fileC[PIO_MAX_NAME + 1];
+
+  snprintf(fileA, PIO_MAX_NAME + 1, "%s_relax_A.nc", TEST_NAME);
+  snprintf(fileB, PIO_MAX_NAME + 1, "%s_relax_B.nc", TEST_NAME);
+  snprintf(fileC, PIO_MAX_NAME + 1, "%s_relax_C.nc", TEST_NAME);
+
+  if((ret = PIOc_Init_Intracomm(test_comm, NUM_IO1, STRIDE1, BASE0,
+                                PIO_REARR_CONTIG, &iosysid))){
+    LOG_RANK0(my_rank, "test_open_create_while_other_file_async_pending() FAILED: "
+      "PIOc_Init_Intracomm() returned %d\n", ret);
+    return ret;
+  }
+  if((ret = init_test_decomp(iosysid, my_rank, ntasks, PIO_REARR_CONTIG, &gdimlen, &ioid))){
+    LOG_RANK0(my_rank, "test_open_create_while_other_file_async_pending() FAILED: "
+      "init_decomp returned %d\n", ret);
+    finalize_iosys(iosysid);
+    return ret;
+  }
+
+  std::vector<int> wdata_A(MAPLEN_PER_RANK), wdata_B(MAPLEN_PER_RANK), wdata_C(MAPLEN_PER_RANK);
+  fill_wdata(wdata_A, my_rank, 0);
+  fill_wdata(wdata_B, my_rank, 1);
+  fill_wdata(wdata_C, my_rank, 2);
+
+  /* (a) Write + close A, then reopen A right away - the reopen must wait for
+   * A's own pending ops/close and see all of A's data */
+  if((ret = write_fixture_file(iosysid, ioid, fileA, gdimlen, wdata_A, NULL, NULL))){
+    fprintf(stderr, "test_open_create_while_other_file_async_pending() FAILED (rank %d): "
+      "writing %s returned %d\n", my_rank, fileA, ret);
+    nerrs++;
+  }
+  nerrs += check_read_file(iosysid, ioid, fileA, PIO_IOTYPE_HDF5, wdata_A, my_rank);
+
+  /* (b) Start writing B and leave it open with its ops possibly still
+   * pending, then open A and (c) create/write/read a PnetCDF file C */
+  int ncid_B = -1, dimid = -1, varid = -1, fmt = PIO_IOTYPE_HDF5;
+  if((ret = PIOc_createfile(iosysid, &ncid_B, &fmt, fileB, PIO_CLOBBER)) ||
+     (ret = PIOc_def_dim(ncid_B, DIM_NAME, (PIO_Offset) gdimlen, &dimid)) ||
+     (ret = PIOc_def_var(ncid_B, VAR_NAME, PIO_INT, NDIM1, &dimid, &varid)) ||
+     (ret = PIOc_enddef(ncid_B)) ||
+     (ret = PIOc_write_darray(ncid_B, varid, ioid, (PIO_Offset) MAPLEN_PER_RANK,
+                              wdata_B.data(), NULL))){
+    fprintf(stderr, "test_open_create_while_other_file_async_pending() FAILED (rank %d): "
+      "creating/writing %s returned %d\n", my_rank, fileB, ret);
+    nerrs++;
+  }
+
+  nerrs += check_read_file(iosysid, ioid, fileA, PIO_IOTYPE_HDF5, wdata_A, my_rank);
+
+#ifdef _PNETCDF
+  {
+    int ncid_C = -1, dimid_C = -1, varid_C = -1, fmt_C = PIO_IOTYPE_PNETCDF;
+    if((ret = PIOc_createfile(iosysid, &ncid_C, &fmt_C, fileC, PIO_CLOBBER)) ||
+       (ret = PIOc_def_dim(ncid_C, DIM_NAME, (PIO_Offset) gdimlen, &dimid_C)) ||
+       (ret = PIOc_def_var(ncid_C, VAR_NAME, PIO_INT, NDIM1, &dimid_C, &varid_C)) ||
+       (ret = PIOc_enddef(ncid_C)) ||
+       (ret = PIOc_write_darray(ncid_C, varid_C, ioid, (PIO_Offset) MAPLEN_PER_RANK,
+                                wdata_C.data(), NULL)) ||
+       (ret = PIOc_closefile(ncid_C))){
+      fprintf(stderr, "test_open_create_while_other_file_async_pending() FAILED (rank %d): "
+        "PnetCDF create/write of %s returned %d\n", my_rank, fileC, ret);
+      nerrs++;
+    }
+    else{
+      nerrs += check_read_file(iosysid, ioid, fileC, PIO_IOTYPE_PNETCDF, wdata_C, my_rank);
+    }
+  }
+#endif
+
+  /* (d) Close B and reopen it right away */
+  if((ret = PIOc_closefile(ncid_B))){
+    fprintf(stderr, "test_open_create_while_other_file_async_pending() FAILED (rank %d): "
+      "closing %s returned %d\n", my_rank, fileB, ret);
+    nerrs++;
+  }
+  nerrs += check_read_file(iosysid, ioid, fileB, PIO_IOTYPE_HDF5, wdata_B, my_rank);
+
+  PIOc_freedecomp(iosysid, ioid);
+  finalize_iosys(iosysid);
+
+  if(my_rank == 0){
+    remove(fileA);
+    remove(fileB);
+    remove(fileC);
+  }
+
+  return (reduce_nerrs(test_comm, nerrs) == 0) ? PIO_NOERR : PIO_EINTERNAL;
+}
+
 /* ------------------------------------------------------------------------ */
 
 #define RUN_SCENARIO(call, name)                                              \
@@ -4796,6 +4929,9 @@ int main(int argc, char **argv)
 
     RUN_SCENARIO(test_subset_put_var_record_dim_no_race(test_comm, my_rank, ntasks),
                  "test_subset_put_var_record_dim_no_race");
+
+    RUN_SCENARIO(test_open_create_while_other_file_async_pending(test_comm, my_rank, ntasks),
+                 "test_open_create_while_other_file_async_pending");
 
 #if PIO_USE_ASYNC_WR_REARR
     RUN_SCENARIO(test_async_rearr_contig_write_sync_read_roundtrip(test_comm, my_rank, ntasks),
