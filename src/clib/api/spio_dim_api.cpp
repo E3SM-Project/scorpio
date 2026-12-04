@@ -5,6 +5,10 @@
 #include "spio_tracer.hpp"
 #include "spio_gptl_utils.hpp"
 
+#if defined(SPIO_API_HOOK_INCLUDE)
+#include SPIO_API_HOOK_INCLUDE
+#endif
+
 /* ================= File meta-data APIs ============== */
 /* APIs for variable dimensions */
 int PIOc_inq_dim(int ncid, int dimid, char *name, PIO_Offset *lenp)
@@ -13,6 +17,9 @@ int PIOc_inq_dim(int ncid, int dimid, char *name, PIO_Offset *lenp)
   SPIO_Util::GPTL_Util::GPTL_timer func_timer("SPIO:PIOc_inq_dimx");
 #endif
   int ret = PIO_NOERR;
+#if defined(SPIO_PRE_API_HOOK)
+  SPIO_PRE_API_HOOK;
+#endif
 #if SPIO_ENABLE_API_TRACING
   SPIO_Util::Tracer::Timed_func_call_tracer tr("PIOc_inq_dim");
   tr.set_file_id(ncid).add_arg("ncid", ncid).add_arg("dimid", dimid).
@@ -23,6 +30,9 @@ int PIOc_inq_dim(int ncid, int dimid, char *name, PIO_Offset *lenp)
 #if SPIO_ENABLE_API_TRACING
   tr.add_rval("*name", name).add_rval("*lenp", lenp);
 #endif
+#if defined(SPIO_POST_API_HOOK)
+  SPIO_POST_API_HOOK;
+#endif
   return ret;
 }
 
@@ -32,6 +42,9 @@ int PIOc_inq_dimid(int ncid, const char *name, int *idp)
   SPIO_Util::GPTL_Util::GPTL_timer func_timer("SPIO:PIOc_inq_dimx");
 #endif
   int ret = PIO_NOERR;
+#if defined(SPIO_PRE_API_HOOK)
+  SPIO_PRE_API_HOOK;
+#endif
 #if SPIO_ENABLE_API_TRACING
   SPIO_Util::Tracer::Timed_func_call_tracer tr("PIOc_inq_dimid");
   tr.set_file_id(ncid).add_arg("ncid", ncid).
@@ -43,6 +56,9 @@ int PIOc_inq_dimid(int ncid, const char *name, int *idp)
   tr.set_dim_id(ncid, *idp);
   tr.add_rval("*idp", idp);
 #endif
+#if defined(SPIO_POST_API_HOOK)
+  SPIO_POST_API_HOOK;
+#endif
   return ret;
 }
 
@@ -52,6 +68,9 @@ int PIOc_inq_dimname(int ncid, int dimid, char *name)
   SPIO_Util::GPTL_Util::GPTL_timer func_timer("SPIO:PIOc_inq_dimx");
 #endif
   int ret = PIO_NOERR;
+#if defined(SPIO_PRE_API_HOOK)
+  SPIO_PRE_API_HOOK;
+#endif
 #if SPIO_ENABLE_API_TRACING
   SPIO_Util::Tracer::Timed_func_call_tracer tr("PIOc_inq_dimname");
   tr.set_file_id(ncid).add_arg("ncid", ncid).add_arg("dimid", dimid).
@@ -62,6 +81,9 @@ int PIOc_inq_dimname(int ncid, int dimid, char *name)
 #if SPIO_ENABLE_API_TRACING
   tr.add_rval("*name", name);
 #endif
+#if defined(SPIO_POST_API_HOOK)
+  SPIO_POST_API_HOOK;
+#endif
   return ret;
 }
 
@@ -71,6 +93,9 @@ int PIOc_inq_dimlen(int ncid, int dimid, PIO_Offset *lenp)
   SPIO_Util::GPTL_Util::GPTL_timer func_timer("SPIO:PIOc_inq_dimx");
 #endif
   int ret = PIO_NOERR;
+#if defined(SPIO_PRE_API_HOOK)
+  SPIO_PRE_API_HOOK;
+#endif
 #if SPIO_ENABLE_API_TRACING
   SPIO_Util::Tracer::Timed_func_call_tracer tr("PIOc_inq_dimlen");
   tr.set_file_id(ncid).add_arg("ncid", ncid).add_arg("dimid", dimid).
@@ -81,6 +106,9 @@ int PIOc_inq_dimlen(int ncid, int dimid, PIO_Offset *lenp)
 #if SPIO_ENABLE_API_TRACING
   tr.add_rval("*lenp", static_cast<long long int>(*lenp));
 #endif
+#if defined(SPIO_POST_API_HOOK)
+  SPIO_POST_API_HOOK;
+#endif
   return ret;
 }
 
@@ -89,12 +117,19 @@ int PIOc_rename_dim(int ncid, int dimid, const char *name)
 #if SPIO_ENABLE_API_TIMING
   SPIO_Util::GPTL_Util::GPTL_timer func_timer("SPIO:PIOc_rename_dim");
 #endif
+#if defined(SPIO_PRE_API_HOOK)
+  SPIO_PRE_API_HOOK;
+#endif
 #if SPIO_ENABLE_API_TRACING
   SPIO_Util::Tracer::Timed_func_call_tracer tr("PIOc_rename_dim");
   tr.set_file_id(ncid).add_arg("ncid", ncid).add_arg("dimid", dimid).
     add_arg("*name", name).flush();
 #endif
-  return PIOc_rename_dim_impl(ncid, dimid, name);
+  int ret = PIOc_rename_dim_impl(ncid, dimid, name);
+#if defined(SPIO_POST_API_HOOK)
+  SPIO_POST_API_HOOK;
+#endif
+  return ret;
 }
 
 int PIOc_def_dim(int ncid, const char *name, PIO_Offset len, int *idp)
@@ -103,6 +138,9 @@ int PIOc_def_dim(int ncid, const char *name, PIO_Offset len, int *idp)
   SPIO_Util::GPTL_Util::GPTL_timer func_timer("SPIO:PIOc_def_dim");
 #endif
   int ret = PIO_NOERR;
+#if defined(SPIO_PRE_API_HOOK)
+  SPIO_PRE_API_HOOK;
+#endif
 #if SPIO_ENABLE_API_TRACING
   SPIO_Util::Tracer::Timed_func_call_tracer tr("PIOc_def_dim");
   tr.set_file_id(ncid).add_arg("ncid", ncid).add_arg("*name", name).
@@ -114,6 +152,9 @@ int PIOc_def_dim(int ncid, const char *name, PIO_Offset len, int *idp)
 #if SPIO_ENABLE_API_TRACING
   tr.set_dim_id(ncid, *idp);
   tr.add_rval("*idp", idp);
+#endif
+#if defined(SPIO_POST_API_HOOK)
+  SPIO_POST_API_HOOK;
 #endif
   return ret;
 }
