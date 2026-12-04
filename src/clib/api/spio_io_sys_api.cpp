@@ -537,3 +537,25 @@ PIO_Offset PIOc_set_buffer_size_limit(PIO_Offset limit)
 #endif
   return ret;
 }
+
+/**
+ * Get the id of the I/O system associated (I/O system used to open/create
+ * the file) with the file
+ *
+ * @param ncid The file handle/id
+ * @returns The id of the I/O system associated with the file
+ */
+int PIOc_get_iosystem(int ncid)
+{
+#if SPIO_ENABLE_API_TIMING
+  //SPIO_Util::GPTL_Util::GPTL_timer func_timer("SPIO:PIOc_get_iosystem");
+#endif
+#if defined(SPIO_PRE_API_HOOK)
+  SPIO_PRE_API_HOOK;
+#endif
+  int ret = PIOc_get_iosystem_impl(ncid);
+#if defined(SPIO_POST_API_HOOK)
+  SPIO_POST_API_HOOK;
+#endif
+  return ret;
+}

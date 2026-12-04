@@ -105,7 +105,7 @@ int PIOc_File_is_Open_impl(int ncid)
  * @param ncid The file handle/id
  * @returns The id of the I/O system associated with the file
  */
-int PIOc_get_iosystem(int ncid)
+int PIOc_get_iosystem_impl(int ncid)
 {
   const int INVALID_IOSYSID = -1;
   file_desc_t *file = NULL;
