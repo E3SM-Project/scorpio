@@ -980,8 +980,14 @@ int spio_hard_closefile(iosystem_desc_t *ios, file_desc_t *file,
      * spio_wait_file_async_pend_ops() below stops being the guaranteed-
      * instant no-op described above and becomes a genuine (and, if that new
      * caller is itself a thread pool worker, deadlock-prone) wait. */
+    /* Read-only HDF5/HDF5C files are always hard closed directly (see
+     * PIOc_closefile_impl()) and CAN still have pending async ops here:
+     * PIOc_setframe() queues a set-frame op regardless of the file's mode.
+     * The wait below (on the application thread, so no deadlock risk)
+     * drains those. The invariant only holds for files opened for writing. */
     assert(!wait_for_file_async_pend_ops ||
            ((file->iotype != PIO_IOTYPE_HDF5) && (file->iotype != PIO_IOTYPE_HDF5C)) ||
+           !(file->mode & PIO_WRITE) ||
            (file->npend_ops == 0));
 #else
     bool wait_for_file_async_pend_ops = (ios->io_comm_info && ios->io_comm_info->is_sync_io_proc());
