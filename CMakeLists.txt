@@ -69,6 +69,7 @@ option (PIO_ENABLE_TESTS  "Enable the testing builds"                       OFF)
 option (PIO_ENABLE_LARGE_TESTS  "Enable large (file, processes) tests"      OFF)
 option (PIO_VALGRIND_CHECK  "Enable memory leak check using valgrind"       OFF)
 option (PIO_TEST_CLOSE_OPEN_FOR_SYNC "Enable close+open to sync file output in tests" OFF)
+option (SPIO_ENABLE_PRE_POST_API_HOOKS "Enable Pre/Post API hooks" OFF)
 
 if (WITH_ADIOS2)
   message(STATUS "Enabling close+open to sync file output for SCORPIO tests (default since ADIOS is enabled)")
@@ -503,6 +504,34 @@ if (PIO_ENABLE_COVERAGE)
   endif ()
 else ()
   message(STATUS "Disabling code coverage... (use -DPIO_ENABLE_COVERAGE:BOOL=ON to enable coverage, only GNU is supported for now)")
+endif ()
+
+#==============================================================================
+# PRE and POST API HOOKS
+#==============================================================================
+# e.g. cmake \
+#         -DSPIO_API_HOOK_INCLUDE:STRING="<cstdlib>" \
+#         -DSPIO_PRE_API_HOOK:STRING="do { printf(\"Hello world\\n\"); } while(0)" \
+#         -DSPIO_POST_API_HOOK:STRING="do { printf(\"Goodbye\\n\"); } while(0)" \
+if (SPIO_ENABLE_PRE_POST_API_HOOKS)
+  message(STATUS "Enabling pre/post API hooks...")
+  if (NOT "${SPIO_API_HOOK_INCLUDE}" STREQUAL "")
+    set (SPIO_API_HOOK_INCLUDE "${SPIO_API_HOOK_INCLUDE}" CACHE STRING "The API hook include header file")
+  endif ()
+  if (NOT "${SPIO_PRE_API_HOOK}" STREQUAL "")
+    set (SPIO_PRE_API_HOOK "${SPIO_PRE_API_HOOK}" CACHE STRING "The pre API hook")
+  else ()
+    message(STATUS "Pre/post API hooks were enabled, but user did not specify pre hook (SPIO_PRE_API_HOOK), disabling pre API hook")
+  endif ()
+  if (NOT "${SPIO_POST_API_HOOK}" STREQUAL "")
+    set (SPIO_POST_API_HOOK "${SPIO_POST_API_HOOK}" CACHE STRING "The post API hook")
+  else ()
+    message(STATUS "Pre/post API hooks were enabled, but user did not specify post hook (SPIO_POST_API_HOOK), disabling post API hook")
+  endif ()
+else ()
+  unset (SPIO_API_HOOK_INCLUDE CACHE)
+  unset (SPIO_PRE_API_HOOK CACHE)
+  unset (SPIO_POST_API_HOOK CACHE)
 endif ()
 
 #==============================================================================

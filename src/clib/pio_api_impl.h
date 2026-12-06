@@ -95,6 +95,7 @@ int PIOc_get_chunk_cache_impl(int iosysid, int iotype, PIO_Offset *sizep, PIO_Of
 int PIOc_set_blocksize_impl(int newblocksize);
 /* Set the IO node data buffer size limit. */
 PIO_Offset PIOc_set_buffer_size_limit_impl(PIO_Offset limit);
+int PIOc_get_iosystem_impl(int ncid);
 
 /* ================= Read/Write APIs for distributed data ================ */
 int PIOc_advanceframe_impl(int ncid, int varid);

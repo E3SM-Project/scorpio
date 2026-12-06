@@ -197,4 +197,13 @@
 /** Number of threads performing asynchronous I/O operations */
 #define SPIO_ASYNC_NTHREADS @SPIO_ASYNC_NTHREADS@
 
+/** API hook include header */
+#cmakedefine SPIO_API_HOOK_INCLUDE @SPIO_API_HOOK_INCLUDE@
+
+/** Pre API hook */
+#cmakedefine SPIO_PRE_API_HOOK @SPIO_PRE_API_HOOK@
+
+/** Post API hook */
+#cmakedefine SPIO_POST_API_HOOK @SPIO_POST_API_HOOK@
+
 #endif /* _PIO_CONFIG_ */
