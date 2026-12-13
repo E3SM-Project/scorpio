@@ -437,7 +437,7 @@ int pio_add_to_iodesc_list(std::shared_ptr<io_desc_t> iodesc, MPI_Comm comm)
   static int pio_iodesc_next_id = PIO_IODESC_START_ID;
 
   assert(iodesc);
-  LOG((2, "pio_add_to_iodesc_list(iodesc=%p)", iodesc));
+  LOG((2, "pio_add_to_iodesc_list(iodesc=%p)", iodesc.get()));
 
   if(comm != MPI_COMM_NULL){
     int tmp_id = pio_iodesc_next_id;
@@ -448,7 +448,7 @@ int pio_add_to_iodesc_list(std::shared_ptr<io_desc_t> iodesc, MPI_Comm comm)
   pio_iodesc_next_id++;
 
   SPIO_Util::SPIO_Lists::GVars::pio_iodesc_list.insert({iodesc->ioid, iodesc});
-  LOG((2, "Added iodesc %p (ioid=%d) to the global list", iodesc, iodesc->ioid));
+  LOG((2, "Added iodesc %p (ioid=%d) to the global list", iodesc.get(), iodesc->ioid));
   return iodesc->ioid;
 }
 

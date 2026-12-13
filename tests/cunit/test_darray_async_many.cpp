@@ -314,23 +314,24 @@ int run_darray_async_test(int iosysid, int my_rank, MPI_Comm test_comm,
     char decomp_filename[PIO_MAX_NAME + 1];
 
     /* Test data. */
-    signed char my_data_byte[LAT_LEN] = {my_rank, my_rank + 1};
-    char my_data_char[LAT_LEN] = {64 + my_rank, 96 + my_rank};
-    short my_data_short[LAT_LEN] = {-my_rank * 10, -my_rank * 10 + 1};
+    /* FIXME: A lot of these values used for initialization, my_rank * x, can easily overflow */
+    signed char my_data_byte[LAT_LEN] = {static_cast<signed char>(my_rank), static_cast<signed char>(my_rank + 1)};
+    char my_data_char[LAT_LEN] = {static_cast<char>(64 + my_rank), static_cast<char>(96 + my_rank)};
+    short my_data_short[LAT_LEN] = {static_cast<short>(-my_rank * 10), static_cast<short>(-my_rank * 10 + 1)};
     int my_data_int[LAT_LEN] = {-NC_MAX_SHORT - my_rank, NC_MAX_SHORT + my_rank + 1};
-    float my_data_float[LAT_LEN] = {my_rank * 10.5, my_rank * 10.5 + 1};
-    double my_data_double[LAT_LEN] = {NC_MAX_FLOAT + my_rank + 0.5, NC_MAX_FLOAT + my_rank * 1.5};
+    float my_data_float[LAT_LEN] = {static_cast<float>(my_rank * 10.5), static_cast<float>(my_rank * 10.5 + 1)};
+    double my_data_double[LAT_LEN] = {static_cast<double>(NC_MAX_FLOAT + my_rank + 0.5), static_cast<double>(NC_MAX_FLOAT + my_rank * 1.5)};
 #ifdef _NETCDF4
-    unsigned char my_data_ubyte[LAT_LEN] = {my_rank * 10, my_rank * 10 + 1};
-    unsigned short my_data_ushort[LAT_LEN] = {my_rank * 1000, my_rank * 1000 + 1};
-    unsigned int my_data_uint[LAT_LEN] = {NC_MAX_SHORT + my_rank * 10, NC_MAX_SHORT + my_rank * 10 + 1};
-    long long my_data_int64[LAT_LEN] = {NC_MAX_INT + my_rank * 10, -NC_MAX_INT + my_rank * 10};
-    unsigned long long my_data_uint64[LAT_LEN] = {NC_MAX_INT64 + my_rank * 10,
-                                                  NC_MAX_INT64 + my_rank * 10 + 1};
+    unsigned char my_data_ubyte[LAT_LEN] = {static_cast<unsigned char>(my_rank * 10), static_cast<unsigned char>(my_rank * 10 + 1)};
+    unsigned short my_data_ushort[LAT_LEN] = {static_cast<unsigned short>(my_rank * 1000), static_cast<unsigned short>(my_rank * 1000 + 1)};
+    unsigned int my_data_uint[LAT_LEN] = {static_cast<unsigned int>(NC_MAX_SHORT + my_rank * 10), static_cast<unsigned int>(NC_MAX_SHORT + my_rank * 10 + 1)};
+    long long my_data_int64[LAT_LEN] = {static_cast<long long>(NC_MAX_INT + my_rank * 10), static_cast<long long>(-NC_MAX_INT + my_rank * 10)};
+    unsigned long long my_data_uint64[LAT_LEN] = {static_cast<unsigned long long>(NC_MAX_INT64 + my_rank * 10),
+                                                  static_cast<unsigned long long>(NC_MAX_INT64 + my_rank * 10 + 1)};
 #endif /* _NETCDF4 */
     int int_4d_data[VERT_LEN * LAT_LEN] = {my_rank, my_rank - 1, my_rank + 1, my_rank};
-    float float_4d_data[VERT_LEN * LAT_LEN] = {my_rank, my_rank - 1, my_rank + 1,
-                                               my_rank + 0.5};
+    float float_4d_data[VERT_LEN * LAT_LEN] = {static_cast<float>(my_rank), static_cast<float>(my_rank - 1),
+                                                static_cast<float>(my_rank + 1), static_cast<float>(my_rank + 0.5)};
 
 #ifdef _NETCDF4
     void *my_data[NTYPE] = {my_data_byte, my_data_char, my_data_short, my_data_int, my_data_float, my_data_double,
