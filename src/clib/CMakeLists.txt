@@ -503,7 +503,7 @@ set (SPIO_PIOC_OBJS
   $<TARGET_OBJECTS:spio_core_iolib>
   $<TARGET_OBJECTS:spio_core_iolib_hdf5>)
 
-if (ADIOS2_FOUND)
+if (WITH_ADIOS2 AND ADIOS2_FOUND)
   set (SPIO_PIOC_OBJS ${SPIO_PIOC_OBJS} $<TARGET_OBJECTS:adios2pio-nm-lib-objs>)
 endif ()
 
