@@ -2,7 +2,7 @@
 ### CMakeList.txt for adios2pio 
 ###-------------------------------------------------------------------------###
 
-message(STATUS "===== Configuring ADIOS to NetCDF Conversion tool... =====")
+message(STATUS "===== Configuring ADIOS to NetCDF Conversion library & tools... =====")
 
 # Add CMake modules in Scorpio
 list (APPEND CMAKE_MODULE_PATH ${SCORPIO_SOURCE_DIR}/cmake)
@@ -95,13 +95,18 @@ macro(create_dummy_adios_lib )
   add_library(adios2pio-nm-lib ${spio_dummy_adios2pio_nm_lib_src})
 endmacro()
 
+# ADIOS to NetCDF conversion library is used by SCORPIO if ADIOS is available
 SET(SRC ${SCORPIO_SOURCE_DIR}/util/argparser.cxx adios2pio-nm.cxx)
 add_library(adios2pio-nm-lib-objs OBJECT ${SCORPIO_SOURCE_DIR}/util/spio_misc_tool_utils.cxx adios2pio-nm-lib.cxx)
 create_dummy_adios_lib()
 include_directories(
   "${PROJECT_SOURCE_DIR}"   # to find foo/foo.h
   "${PROJECT_BINARY_DIR}")  # to find foo/config.h
-add_spio_executable(adios2pio-nm.exe TRUE "" ${SRC})
+
+# The ADIOS to NetCDF conversion tool is installed iff PIO_ENABLE_TOOLS is ON
+if (PIO_ENABLE_TOOLS)
+  add_spio_executable(adios2pio-nm.exe TRUE "" ${SRC})
+endif ()
 
 #==============================================================================
 #  SET THE COMPILER OPTIONS
@@ -133,15 +138,17 @@ target_include_directories(adios2pio-nm-lib-objs PRIVATE
   ${HDF5_C_INCLUDE_DIRS}
   ${PIO_C_EXTRA_INCLUDE_DIRS})
 
-target_include_directories(adios2pio-nm.exe PRIVATE
-  ${SCORPIO_SOURCE_DIR}/src/clib
-  ${SCORPIO_SOURCE_DIR}/src/clib/util
-  ${SCORPIO_BINARY_DIR}/src/clib
-  ${SCORPIO_SOURCE_DIR}/util
-  ${PnetCDF_C_INCLUDE_DIRS}
-  ${NETCDF_C_INCLUDE_DIRS}
-  ${HDF5_C_INCLUDE_DIRS}
-  ${PIO_C_EXTRA_INCLUDE_DIRS})
+if (PIO_ENABLE_TOOLS)
+  target_include_directories(adios2pio-nm.exe PRIVATE
+    ${SCORPIO_SOURCE_DIR}/src/clib
+    ${SCORPIO_SOURCE_DIR}/src/clib/util
+    ${SCORPIO_BINARY_DIR}/src/clib
+    ${SCORPIO_SOURCE_DIR}/util
+    ${PnetCDF_C_INCLUDE_DIRS}
+    ${NETCDF_C_INCLUDE_DIRS}
+    ${HDF5_C_INCLUDE_DIRS}
+    ${PIO_C_EXTRA_INCLUDE_DIRS})
+endif ()
 
 # Adding path to internal GPTL lib, if needed
 if (PIO_ENABLE_TIMING)
@@ -152,8 +159,10 @@ if (PIO_ENABLE_TIMING)
     # Use internal GPTL lib
     target_include_directories(adios2pio-nm-lib-objs
       PRIVATE ${PROJECT_SOURCE_DIR}/../src/gptl)
-    target_include_directories(adios2pio-nm.exe
-      PRIVATE ${PROJECT_SOURCE_DIR}/../src/gptl)
+    if (PIO_ENABLE_TOOLS)
+      target_include_directories(adios2pio-nm.exe
+        PRIVATE ${PROJECT_SOURCE_DIR}/../src/gptl)
+    endif ()
   endif ()
 endif ()
 
@@ -225,9 +234,10 @@ if (PIO_C_EXTRA_LINK_FLAGS)
     LINK_FLAGS ${PIO_C_EXTRA_LINK_FLAGS})
 endif ()
 
-#TARGET_LINK_LIBRARIES(adios2pio-nm-lib-objs PRIVATE pioc)
 TARGET_LINK_LIBRARIES(adios2pio-nm-lib-objs PRIVATE spio_default_public_options)
-TARGET_LINK_LIBRARIES(adios2pio-nm.exe PRIVATE adios2pio-nm-lib-objs)
+if (PIO_ENABLE_TOOLS)
+  TARGET_LINK_LIBRARIES(adios2pio-nm.exe PRIVATE adios2pio-nm-lib-objs)
+endif ()
 
 #==============================================================================
 #  INSTALL
@@ -240,8 +250,10 @@ install (TARGETS adios2pio-nm-lib
 # Install the header File
 install (FILES ${CMAKE_CURRENT_SOURCE_DIR}/adios2pio-nm-lib.h DESTINATION include)
 
-# Install the ADIOS to NetCDF conversion tool
-install (TARGETS adios2pio-nm.exe DESTINATION bin)
+if (PIO_ENABLE_TOOLS)
+  # Install the ADIOS to NetCDF conversion tool
+  install (TARGETS adios2pio-nm.exe DESTINATION bin)
+endif ()
 
 # Install the cmake config file with targets to the cmake directory
 install (EXPORT spio-targets-adios
