@@ -23,7 +23,7 @@
  <tr style="height: 56px;">
   <td id="projectalign" style="padding-left: 0.5em;">
    <div id="projectname">SCORPIO
-   &#160;<span id="projectnumber">2.0.4</span>
+   &#160;<span id="projectnumber">2.1.1</span>
    </div>
   </td>
  </tr>
@@ -75,11 +75,11 @@ SCORPIO Usage Overview</h3>
 <li>
 Initialize the SCORPIO library using the <a class="el" href="group___p_i_o__init.html">PIO_init</a> API. The API returns an "I/O system" that is associated with the MPI communicator passed by the user. All calls on this I/O system are collective. The application can initialize the library multiple times, if needed.  </li>
 <li>
-Create a SCORPIO I/O decomposition, that describes how the data is laid out in memory, using the <a class="el" href="group___p_i_o__initdecomp.html">PIO_initdecomp</a> API  </li>
+Create a SCORPIO I/O decomposition, that describes how the data is laid out in memory, using the PIO_initdecomp API  </li>
 <li>
 Create/Open files using the <a class="el" href="group___p_i_o__createfile.html">PIO_createfile</a> / <a class="el" href="group___p_i_o__openfile.html">PIO_openfile</a> APIs. The I/O type specified in this API allows users to choose between low-level I/O libraries (PnetCDF, NetCDF, HDF5, ADIOS)  </li>
 <li>
-Read/Write data using the <a class="el" href="group___p_i_o__get__var.html">PIO_get_var</a> / <a class="el" href="group___p_i_o__put__var.html">PIO_put_var</a> APIs for data that is not decomposed across multiple MPI processes and using the <a class="el" href="group___p_i_o__read__darray.html">PIO_read_darray</a> / <a class="el" href="group___p_i_o__write__darray.html">PIO_write_darray</a> for data that is decomposed across multiple MPI processes  </li>
+Read/Write data using the PIO_get_var / PIO_put_var APIs for data that is not decomposed across multiple MPI processes and using the PIO_read_darray / PIO_write_darray for data that is decomposed across multiple MPI processes  </li>
 <li>
 Close files (<a class="el" href="group___p_i_o__closefile.html">PIO_closefile</a>) and finalize the SCORPIO library (<a class="el" href="group___p_i_o__finalize.html">PIO_finalize</a>)  </li>
 </ol>
@@ -87,7 +87,7 @@ Close files (<a class="el" href="group___p_i_o__closefile.html">PIO_closefile</a
 </div><!-- PageDoc -->
 <!-- start footer part -->
 <hr class="footer"/><address class="footer"><small>
-Generated on Wed Dec 9 2026 12:35:16 for SCORPIO by&#160;<a href="https://www.doxygen.org/index.html"><img class="footer" src="doxygen.svg" width="104" height="31" alt="doxygen"/></a> 1.9.1
+Generated on Tue Dec 15 2026 12:05:07 for SCORPIO by&#160;<a href="https://www.doxygen.org/index.html"><img class="footer" src="doxygen.svg" width="104" height="31" alt="doxygen"/></a> 1.9.1
 </small></address>
 </body>
 </html>
